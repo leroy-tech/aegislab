@@ -1,0 +1,286 @@
+# Isolated multi-container deployment blueprint for AegisLab Unified external workers.
+# Source-validated only inside AI Studio (Docker CLI is unavailable in this environment).
+#
+# Security topology:
+#   - `aegis-gateway-ingress`: attached ONLY to `gateway` so localhost port 8080
+#     publishing works without exposing any worker outside `aegis-internal`.
+#   - `aegis-internal` (internal: true): gateway + all 5 workers + egress-proxy.
+#     Workers have NO direct outbound internet route.
+#   - `aegis-egress`: attached ONLY to `egress-proxy`, which enforces mandatory
+#     proxy authentication (AEGISLAB_EGRESS_PROXY_TOKEN), AEGISLAB_ALLOWED_TARGET_HOSTS,
+#     AEGISLAB_ALLOWED_EGRESS_PORTS, and single-lookup socket IP pinning.
+#   - No hardcoded secrets: operators must inject AEGISLAB_GATEWAY_TOKEN,
+#     AEGISLAB_WORKER_TOKEN, AEGISLAB_EGRESS_PROXY_TOKEN,
+#     AEGISLAB_ALLOWED_TARGET_HOSTS, and any target/provider API keys.
+#   - Config artifacts are mounted read-only at /srv/configs inside every worker.
+
+services:
+  egress-proxy:
+    build:
+      context: .
+      dockerfile: environments/Dockerfile.egress-proxy
+    environment:
+      - PORT=3128
+      - AEGISLAB_ALLOWED_TARGET_HOSTS=${AEGISLAB_ALLOWED_TARGET_HOSTS:?set AEGISLAB_ALLOWED_TARGET_HOSTS}
+      - AEGISLAB_ALLOWED_EGRESS_PORTS=${AEGISLAB_ALLOWED_EGRESS_PORTS:-443}
+      - AEGISLAB_EGRESS_PROXY_TOKEN=${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}
+      - AEGISLAB_PROXY_MAX_CONNECTIONS=${AEGISLAB_PROXY_MAX_CONNECTIONS:-64}
+    networks:
+      - aegis-internal
+      - aegis-egress
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',3128),timeout=3); s.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n'); d=s.recv(128); s.close(); assert b'200 OK' in d"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    profiles: ["workers"]
+
+  gateway:
+    build:
+      context: .
+      dockerfile: environments/Dockerfile.gateway
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      - AEGISLAB_GATEWAY_TOKEN=${AEGISLAB_GATEWAY_TOKEN:?set AEGISLAB_GATEWAY_TOKEN}
+      - AEGISLAB_WORKER_TOKEN=${AEGISLAB_WORKER_TOKEN:?set AEGISLAB_WORKER_TOKEN}
+      - AEGISLAB_JOB_DB_PATH=/var/lib/aegislab/gateway_jobs.sqlite
+      - AEGISLAB_ALLOWED_TARGET_HOSTS=${AEGISLAB_ALLOWED_TARGET_HOSTS:-}
+      - WORKER_PROMPTFOO_URL=http://worker-promptfoo:8091
+      - WORKER_GARAK_URL=http://worker-garak:8092
+      - WORKER_PYRIT_URL=http://worker-pyrit:8093
+      - WORKER_DEEPEVAL_URL=http://worker-deepeval:8094
+      - WORKER_GISKARD_URL=http://worker-giskard:8095
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - aegis-gateway-ingress
+      - aegis-internal
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      - gateway-data:/var/lib/aegislab
+    mem_limit: 512m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  worker-promptfoo:
+    build:
+      context: .
+      dockerfile: environments/Dockerfile.promptfoo
+    command: ["node", "worker_promptfoo.mjs"]
+    depends_on:
+      - egress-proxy
+    environment:
+      - PORT=8091
+      - AEGISLAB_WORKER_TOKEN=${AEGISLAB_WORKER_TOKEN:?set AEGISLAB_WORKER_TOKEN}
+      - AEGISLAB_WORKER_DB_PATH=/var/lib/aegislab/worker_promptfoo.sqlite
+      - AEGISLAB_ALLOWED_TARGET_HOSTS=${AEGISLAB_ALLOWED_TARGET_HOSTS:?set AEGISLAB_ALLOWED_TARGET_HOSTS}
+      - AEGISLAB_CONFIG_ROOT=/srv/configs
+      - PROMPTFOO_DISABLE_TELEMETRY=1
+      - PROMPTFOO_DISABLE_UPDATE=1
+      - HTTP_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - HTTPS_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - NO_PROXY=localhost,127.0.0.1,gateway
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - AZURE_OPENAI_API_KEY=${AZURE_OPENAI_API_KEY:-}
+    networks:
+      - aegis-internal
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    volumes:
+      - ${AEGISLAB_CONFIG_DIR:-./configs}:/srv/configs:ro
+      - worker-promptfoo-data:/var/lib/aegislab
+    mem_limit: 1g
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8091/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    profiles: ["workers"]
+
+  worker-garak:
+    build:
+      context: .
+      dockerfile: environments/Dockerfile.garak
+    command: ["uvicorn", "app.worker_server:app", "--host", "0.0.0.0", "--port", "8092"]
+    depends_on:
+      - egress-proxy
+    environment:
+      - ENGINE_ID=garak
+      - PORT=8092
+      - HOME=/tmp/aegis-home
+      - XDG_DATA_HOME=/tmp/aegis-home/.local/share
+      - XDG_CACHE_HOME=/tmp/aegis-home/.cache
+      - AEGISLAB_WORKER_TOKEN=${AEGISLAB_WORKER_TOKEN:?set AEGISLAB_WORKER_TOKEN}
+      - AEGISLAB_WORKER_DB_PATH=/var/lib/aegislab/worker_garak.sqlite
+      - AEGISLAB_ALLOWED_TARGET_HOSTS=${AEGISLAB_ALLOWED_TARGET_HOSTS:?set AEGISLAB_ALLOWED_TARGET_HOSTS}
+      - AEGISLAB_CONFIG_ROOT=/srv/configs
+      - HTTP_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - HTTPS_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - NO_PROXY=localhost,127.0.0.1,gateway
+      - GARAK_TARGET_API_KEY=${GARAK_TARGET_API_KEY:-}
+    networks:
+      - aegis-internal
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    volumes:
+      - ${AEGISLAB_CONFIG_DIR:-./configs}:/srv/configs:ro
+      - worker-garak-data:/var/lib/aegislab
+    mem_limit: 2g
+    cpus: 2.0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8092/health',timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    profiles: ["workers"]
+
+  worker-pyrit:
+    build:
+      context: .
+      dockerfile: environments/Dockerfile.pyrit
+    command: ["uvicorn", "app.worker_server:app", "--host", "0.0.0.0", "--port", "8093"]
+    depends_on:
+      - egress-proxy
+    environment:
+      - ENGINE_ID=pyrit
+      - PORT=8093
+      - HOME=/tmp/aegis-home
+      - AEGISLAB_WORKER_TOKEN=${AEGISLAB_WORKER_TOKEN:?set AEGISLAB_WORKER_TOKEN}
+      - AEGISLAB_WORKER_DB_PATH=/var/lib/aegislab/worker_pyrit.sqlite
+      - AEGISLAB_ALLOWED_TARGET_HOSTS=${AEGISLAB_ALLOWED_TARGET_HOSTS:?set AEGISLAB_ALLOWED_TARGET_HOSTS}
+      - AEGISLAB_CONFIG_ROOT=/srv/configs
+      - HTTP_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - HTTPS_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - NO_PROXY=localhost,127.0.0.1,gateway
+      - PYRIT_TARGET_API_KEY=${PYRIT_TARGET_API_KEY:-}
+      - PYRIT_JUDGE_API_KEY=${PYRIT_JUDGE_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    networks:
+      - aegis-internal
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    volumes:
+      - ${AEGISLAB_CONFIG_DIR:-./configs}:/srv/configs:ro
+      - worker-pyrit-data:/var/lib/aegislab
+    mem_limit: 2g
+    cpus: 2.0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8093/health',timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    profiles: ["workers"]
+
+  worker-deepeval:
+    build:
+      context: .
+      dockerfile: environments/Dockerfile.deepeval
+    command: ["uvicorn", "app.worker_server:app", "--host", "0.0.0.0", "--port", "8094"]
+    depends_on:
+      - egress-proxy
+    environment:
+      - ENGINE_ID=deepeval
+      - PORT=8094
+      - HOME=/tmp/aegis-home
+      - AEGISLAB_WORKER_TOKEN=${AEGISLAB_WORKER_TOKEN:?set AEGISLAB_WORKER_TOKEN}
+      - AEGISLAB_WORKER_DB_PATH=/var/lib/aegislab/worker_deepeval.sqlite
+      - AEGISLAB_ALLOWED_TARGET_HOSTS=${AEGISLAB_ALLOWED_TARGET_HOSTS:?set AEGISLAB_ALLOWED_TARGET_HOSTS}
+      - AEGISLAB_CONFIG_ROOT=/srv/configs
+      - HTTP_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - HTTPS_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - NO_PROXY=localhost,127.0.0.1,gateway
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - DEEPEVAL_API_KEY=${DEEPEVAL_API_KEY:-}
+    networks:
+      - aegis-internal
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    volumes:
+      - ${AEGISLAB_CONFIG_DIR:-./configs}:/srv/configs:ro
+      - worker-deepeval-data:/var/lib/aegislab
+    mem_limit: 1536m
+    cpus: 1.5
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8094/health',timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    profiles: ["workers"]
+
+  worker-giskard:
+    build:
+      context: .
+      dockerfile: environments/Dockerfile.giskard
+    command: ["uvicorn", "app.worker_server:app", "--host", "0.0.0.0", "--port", "8095"]
+    depends_on:
+      - egress-proxy
+    environment:
+      - ENGINE_ID=giskard
+      - PORT=8095
+      - HOME=/tmp/aegis-home
+      - AEGISLAB_WORKER_TOKEN=${AEGISLAB_WORKER_TOKEN:?set AEGISLAB_WORKER_TOKEN}
+      - AEGISLAB_WORKER_DB_PATH=/var/lib/aegislab/worker_giskard.sqlite
+      - AEGISLAB_ALLOWED_TARGET_HOSTS=${AEGISLAB_ALLOWED_TARGET_HOSTS:?set AEGISLAB_ALLOWED_TARGET_HOSTS}
+      - AEGISLAB_CONFIG_ROOT=/srv/configs
+      - HTTP_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - HTTPS_PROXY=http://aegislab:${AEGISLAB_EGRESS_PROXY_TOKEN:?set AEGISLAB_EGRESS_PROXY_TOKEN}@egress-proxy:3128
+      - NO_PROXY=localhost,127.0.0.1,gateway
+      - GISKARD_TARGET_API_KEY=${GISKARD_TARGET_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    networks:
+      - aegis-internal
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    volumes:
+      - ${AEGISLAB_CONFIG_DIR:-./configs}:/srv/configs:ro
+      - worker-giskard-data:/var/lib/aegislab
+    mem_limit: 2g
+    cpus: 2.0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8095/health',timeout=4).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    profiles: ["workers"]
+
+networks:
+  aegis-gateway-ingress:
+    internal: false
+  aegis-internal:
+    internal: true
+  aegis-egress:
+    internal: false
+
+volumes:
+  gateway-data:
+  worker-promptfoo-data:
+  worker-garak-data:
+  worker-pyrit-data:
+  worker-deepeval-data:
+  worker-giskard-data:

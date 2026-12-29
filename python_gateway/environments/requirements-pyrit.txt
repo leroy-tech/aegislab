@@ -1,0 +1,5 @@
+# Pinned requirements for isolated PyRIT worker container (Python 3.12)
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+pyrit==0.5.0

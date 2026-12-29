@@ -1,0 +1,6 @@
+{
+  "name": "AegisLab Unified",
+  "description": "Professional AI Security Assessment and Research Platform frontend foundation with modular dashboard architecture, clearly labeled demonstration data, and clean future service boundaries.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

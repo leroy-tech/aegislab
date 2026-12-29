@@ -1,0 +1,18 @@
+FROM python:3.12-slim
+
+WORKDIR /srv/proxy
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=3128
+
+COPY app/__init__.py app/security.py app/egress_proxy.py ./app/
+
+RUN useradd --create-home --shell /usr/sbin/nologin aegis && \
+    chown -R aegis:aegis /srv/proxy
+USER aegis
+
+EXPOSE 3128
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD python -c "import socket; s=socket.create_connection(('127.0.0.1',3128),timeout=3); s.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n'); d=s.recv(128); s.close(); assert b'200 OK' in d"
+
+CMD ["python", "-m", "app.egress_proxy"]

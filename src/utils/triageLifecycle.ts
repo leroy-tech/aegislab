@@ -20,6 +20,7 @@ export const REMEDIATION_STATUSES: RemediationStatus[] = [
   'in_progress',
   'awaiting_retest',
   'verified_closed',
+  'reopened',
 ];
 
 export const SEVERITY_ORDER: RiskSeverity[] = [
@@ -43,6 +44,7 @@ export const REMEDIATION_STATUS_LABELS: Record<RemediationStatus, string> = {
   in_progress: 'In Progress',
   awaiting_retest: 'Awaiting Retest',
   verified_closed: 'Verified Closed',
+  reopened: 'Reopened',
 };
 
 export const ALLOWED_FINDING_TRANSITIONS: Record<FindingStatus, FindingStatus[]> = {
@@ -56,8 +58,9 @@ export const ALLOWED_FINDING_TRANSITIONS: Record<FindingStatus, FindingStatus[]>
 export const ALLOWED_REMEDIATION_TRANSITIONS: Record<RemediationStatus, RemediationStatus[]> = {
   open: ['in_progress', 'awaiting_retest'],
   in_progress: ['open', 'awaiting_retest'],
-  awaiting_retest: ['in_progress', 'verified_closed'],
-  verified_closed: ['in_progress'],
+  awaiting_retest: ['in_progress', 'reopened', 'verified_closed'],
+  verified_closed: ['in_progress', 'reopened'],
+  reopened: ['in_progress', 'awaiting_retest'],
 };
 
 export interface TransitionCheckResult {
@@ -208,7 +211,7 @@ export function summarizePersistedIntelligence(
   let awaitingRetest = 0;
   let verifiedClosed = 0;
   for (const rem of remediations) {
-    if (rem.status === 'open' || rem.status === 'in_progress') {
+    if (rem.status === 'open' || rem.status === 'in_progress' || rem.status === 'reopened') {
       openRemediations += 1;
     } else if (rem.status === 'awaiting_retest') {
       awaitingRetest += 1;

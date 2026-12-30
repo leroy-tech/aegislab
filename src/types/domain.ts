@@ -209,7 +209,12 @@ export type FindingStatus = 'open' | 'triaged' | 'in_remediation' | 'resolved' |
 
 export type RemediationPriority = 'critical' | 'high' | 'medium' | 'low';
 
-export type RemediationStatus = 'open' | 'in_progress' | 'awaiting_retest' | 'verified_closed';
+export type RemediationStatus =
+  | 'open'
+  | 'in_progress'
+  | 'awaiting_retest'
+  | 'verified_closed'
+  | 'reopened';
 
 export interface FindingInvestigationNote {
   id: string;
@@ -239,6 +244,7 @@ export interface RemediationItemRecord {
   status: RemediationStatus;
   dueDate: string | null;
   mitigationNotes: string;
+  retestJobId?: string | null;
   createdAt: string;
   updatedAt: string;
   findingTitle?: string;
@@ -248,6 +254,7 @@ export interface RemediationItemRecord {
   findingEngineId?: EngineId;
   findingProvenance?: 'demonstration' | 'engine_verified';
   targetId?: string;
+  workspaceId?: string;
   targetName?: string;
   targetKind?: TargetKind;
   latestRetest?: RemediationRetestLink | null;
@@ -295,6 +302,7 @@ export interface NormalizedFinding {
   jobId: string;
   engineId: EngineId;
   targetId: string;
+  workspaceId?: string;
   targetName?: string | null;
   targetKind?: TargetKind | null;
   jobState?: JobState | null;
@@ -343,42 +351,171 @@ export interface CoverageCell {
   note: string;
 }
 
+export type SentinelCaseStatus = 'open' | 'investigating' | 'contained' | 'closed';
+
 export interface SentinelCaseRecord {
   id: string;
+  workspaceId?: string;
   title: string;
   severity: RiskSeverity;
-  status: 'open' | 'investigating' | 'contained' | 'closed';
+  status: SentinelCaseStatus;
   assignee: string;
   sourceEngine: EngineId;
   summary: string;
   linkedFindingId: string | null;
+  linkedFindingIds?: string[];
+  linkedFindings?: Array<{
+    id: string;
+    title: string;
+    severity: RiskSeverity;
+    status: FindingStatus;
+    engineId: EngineId;
+    provenance: 'demonstration' | 'engine_verified';
+  }>;
   provenance: 'demonstration' | 'backend_persisted';
   timeline: Array<{ timestamp: string; actor: string; event: string }>;
+  createdAt?: string;
   updatedAt: string;
+}
+
+export type ResearchExperimentStatus = 'draft' | 'ready' | 'archived';
+
+export interface ResearchExperimentNote {
+  id: string;
+  experimentId: string;
+  author: string;
+  note: string;
+  createdAt: string;
 }
 
 export interface ResearchExperimentRecord {
   id: string;
+  workspaceId?: string;
   title: string;
   hypothesis: string;
   targetCategory: string;
   enginesPlanned: EngineId[];
-  status: 'draft' | 'ready' | 'archived';
+  status: ResearchExperimentStatus;
   datasetRef: string;
+  datasetSha256?: string | null;
+  datasetMetadata?: Record<string, unknown> | null;
   provenance: 'demonstration' | 'backend_persisted';
+  notes?: ResearchExperimentNote[];
+  linkedJobIds?: string[];
+  linkedJobs?: Array<{
+    id: string;
+    state: JobState;
+    mode: OperatingMode;
+    isDemoExecution: boolean;
+    executionMode: ExecutionMode | null;
+    summary: string;
+    createdAt: string;
+  }>;
+  createdAt?: string;
   updatedAt: string;
 }
 
+export type CicdTriggerType = 'pull_request' | 'main_merge' | 'scheduled_nightly' | 'manual_cli';
+
+export type CicdExportFormat = 'sarif' | 'json' | 'both';
+
+export type CicdDecision = 'pass' | 'block' | 'inconclusive' | 'received';
+
 export interface CicdPolicyRecord {
   id: string;
+  workspaceId?: string;
   name: string;
-  triggerType: 'pull_request' | 'main_merge' | 'scheduled_nightly' | 'manual_cli';
+  triggerType: CicdTriggerType;
   failSeverityThreshold: RiskSeverity;
   requiredEngines: EngineId[];
-  exportFormat: 'sarif' | 'json' | 'both';
+  exportFormat: CicdExportFormat;
   enabled: boolean;
   notes: string;
+  createdAt?: string;
   updatedAt: string;
+}
+
+export interface CicdWebhookEventRecord {
+  id: string;
+  policyId: string | null;
+  policyName?: string | null;
+  eventType: string;
+  idempotencyKey: string;
+  payloadSha256: string;
+  decision: CicdDecision;
+  createdAt: string;
+}
+
+export interface CicdGateEvaluationResult {
+  policyId: string;
+  policyName: string;
+  triggerType: CicdTriggerType;
+  failSeverityThreshold: RiskSeverity;
+  requiredEngines: EngineId[];
+  decision: CicdDecision;
+  reason: string;
+  matchingFindingIds: string[];
+  evaluatedEngines: EngineId[];
+  unavailableEngines: EngineId[];
+  evaluatedAt: string;
+  executionMode: 'local_evaluation';
+}
+
+export type GovernanceStatus = 'planned' | 'partial' | 'mapped' | 'reviewed';
+
+export interface GovernanceEvidenceLinkRecord {
+  id: string;
+  controlId: string;
+  workspaceId?: string | null;
+  findingId: string | null;
+  findingTitle?: string | null;
+  findingSeverity?: RiskSeverity | null;
+  findingStatus?: FindingStatus | null;
+  evidenceNote: string;
+  provenance: 'demonstration' | 'backend_persisted';
+  createdAt: string;
+}
+
+export interface GovernanceControlRecord {
+  id: string;
+  framework: string;
+  controlCode: string;
+  title: string;
+  domain: string;
+  status: GovernanceStatus;
+  evidenceCount?: number;
+  evidenceLinks?: GovernanceEvidenceLinkRecord[];
+  createdAt: string;
+}
+
+export interface Phase2COperationsSummary {
+  sentinel: {
+    total: number;
+    openOrInvestigating: number;
+    contained: number;
+    closed: number;
+    demoCount: number;
+    persistedCount: number;
+  };
+  research: {
+    total: number;
+    draft: number;
+    ready: number;
+    archived: number;
+    demoCount: number;
+    persistedCount: number;
+  };
+  cicd: {
+    totalPolicies: number;
+    enabledPolicies: number;
+    disabledPolicies: number;
+    recordedEvents: number;
+  };
+  governance: {
+    totalControls: number;
+    byStatus: Record<GovernanceStatus, number>;
+    evidenceLinks: number;
+  };
 }
 
 export interface ActivityEntry {
@@ -425,3 +562,47 @@ export interface UiPreferences {
   defaultOperatingMode: OperatingMode;
   compactSidebar: boolean;
 }
+
+export type AuthMode =
+  | 'local_demo_only_until_auth_configured'
+  | 'enforced_unconfigured'
+  | 'oidc_partial_misconfigured'
+  | 'oidc_pending_verification'
+  | 'dev_local_session'
+  | 'oidc_session';
+
+export interface AuthUser {
+  id: string;
+  subject: string;
+  issuer: string;
+  email: string;
+  displayName: string;
+  globalRole: import('../utils/authPolicy').UserRole;
+  disabled: boolean;
+  workspaceIds: string[];
+  workspaceRoles?: Record<string, import('../utils/authPolicy').UserRole>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthStatusResponse {
+  configured: boolean;
+  verified: boolean;
+  enforced: boolean;
+  oidcConfigured: boolean;
+  devAuthEnabled: boolean;
+  externalAssessmentsPermitted: boolean;
+  mode: AuthMode;
+  authenticated: boolean;
+  activeWorkspaceId: string | null;
+  permissions: import('../utils/authPolicy').Permission[];
+  user: AuthUser | null;
+  csrfToken: string | null;
+  webhook: {
+    enabled: boolean;
+    configured: boolean;
+    maxSkewSeconds: number;
+    maxPayloadBytes: number;
+  };
+}
+

@@ -9,6 +9,7 @@ import { AppShell } from './components/layout/AppShell';
 import { CicdDevSecOpsPage } from './components/modules/CicdDevSecOpsPage';
 import { ContractInspectorDrawer } from './components/modules/ContractInspectorDrawer';
 import { EvidenceDrawer } from './components/modules/EvidenceDrawer';
+import { GovernancePage } from './components/modules/GovernancePage';
 import { IntegrationManagementPage } from './components/modules/IntegrationManagementPage';
 import { ModuleWorkspacePage } from './components/modules/ModuleWorkspacePage';
 import { RemediationPage } from './components/modules/RemediationPage';
@@ -17,6 +18,7 @@ import { SentinelInvestigationPage } from './components/modules/SentinelInvestig
 import { SettingsAuditPage } from './components/modules/SettingsAuditPage';
 import { UnifiedIntelligencePage } from './components/modules/UnifiedIntelligencePage';
 import { OverviewPage } from './components/overview/OverviewPage';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import { DEMO_ACTIVITY_ENTRIES, MODULE_BLUEPRINTS } from './data/demoData';
 import { DEMO_FINDINGS } from './data/intelligenceDemo';
 import { getNavItemById } from './data/navigation';
@@ -41,7 +43,8 @@ import type { NavSectionId } from './types/navigation';
 import { appendAuditEntry } from './utils/formatters';
 import { buildRoutePath, parseRoute } from './utils/routing';
 
-export default function App() {
+function AppContent() {
+  const { sessionExpired, clearSessionExpired } = useAuth();
   const initialRoute = useMemo(() => parseRoute(window.location.pathname), []);
   const [preferences, setPreferences] = useState<UiPreferences>(() => loadPreferences());
   const [activeSection, setActiveSection] = useState<NavSectionId>(initialRoute.sectionId);
@@ -370,6 +373,7 @@ export default function App() {
             pushPath(buildRoutePath({ findingId }));
           }}
           onOpenRemediation={() => handleSelectSection('remediation')}
+          onNavigateSection={handleSelectSection}
           onOpenEngineWorkspace={handleSelectEngine}
           onJobsSettled={refreshFindings}
         />
@@ -390,11 +394,29 @@ export default function App() {
     }
 
     if (activeSection === 'sentinel-investigation') {
-      return <SentinelInvestigationPage />;
+      return (
+        <SentinelInvestigationPage
+          onInspectFindingById={(findingId) => {
+            setSelectedFindingId(findingId);
+            pushPath(buildRoutePath({ findingId }));
+          }}
+        />
+      );
     }
 
     if (activeSection === 'research-lab') {
       return <ResearchLabPage />;
+    }
+
+    if (activeSection === 'governance') {
+      return (
+        <GovernancePage
+          onInspectFindingById={(findingId) => {
+            setSelectedFindingId(findingId);
+            pushPath(buildRoutePath({ findingId }));
+          }}
+        />
+      );
     }
 
     if (activeSection === 'integration-management') {
@@ -452,6 +474,21 @@ export default function App() {
         setContractDrawerState({ open: true, contractName: 'PythonSecurityEngineContract' })
       }
     >
+      {sessionExpired ? (
+        <div
+          role="alert"
+          className="mb-4 px-4 py-2.5 rounded-md border border-amber-500/30 bg-amber-500/10 text-xs text-[var(--ink)] flex items-center justify-between gap-3"
+        >
+          <span>Your session expired or was revoked. Sign in again under Settings and Audit Logs.</span>
+          <button
+            type="button"
+            onClick={clearSessionExpired}
+            className="underline cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
       {findingSyncError ? (
         <div
           role="alert"
@@ -491,5 +528,13 @@ export default function App() {
         onClose={() => setContractDrawerState({ open: false, contractName: null })}
       />
     </AppShell>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <AppContent />
+    </AuthProvider>
   );
 }

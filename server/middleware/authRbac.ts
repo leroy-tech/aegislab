@@ -1,0 +1,593 @@
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
+import type { AuthMode, AuthUser } from '../../src/types/domain';
+import {
+  canAccessWorkspace,
+  GLOBAL_ONLY_PERMISSIONS,
+  hasAnyWorkspacePermission,
+  hasPermission,
+  hasWorkspacePermission,
+  type Permission,
+} from '../../src/utils/authPolicy';
+import { getAuthPostureLabel, type ServerConfig } from '../config';
+import {
+  type AuthSessionRecord,
+  CSRF_HEADER_NAME,
+  getSessionByRawToken,
+  safeTimingEqual,
+  SESSION_COOKIE_NAME,
+} from '../services/authService';
+import { appendServerAuditLog } from '../services/jobManager';
+
+export interface RequestAuthContext {
+  authenticated: boolean;
+  tokenSource: 'cookie' | 'bearer' | null;
+  authMode: AuthMode;
+  user: AuthUser | null;
+  session: AuthSessionRecord | null;
+  activeWorkspaceId: string | null;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      auth: RequestAuthContext;
+    }
+  }
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export function parseCookies(headerValue: string | undefined): Map<string, string> {
+  const cookies = new Map<string, string>();
+  if (!headerValue) return cookies;
+  for (const part of headerValue.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      cookies.set(key, decodeURIComponent(rawVal));
+    } catch {
+      cookies.set(key, rawVal);
+    }
+  }
+  return cookies;
+}
+
+export function extractAuthToken(req: Request): { token: string; source: 'cookie' | 'bearer' } | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) {
+      return { token: bearer, source: 'bearer' };
+    }
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies.get(SESSION_COOKIE_NAME);
+  if (cookieToken) {
+    return { token: cookieToken, source: 'cookie' };
+  }
+  return null;
+}
+
+const VALID_HOST_PORT_REGEX = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$/;
+
+type TrustProxyFn = (addr: string | undefined, hopIndex: number) => boolean;
+
+/**
+ * Counts how many trusted proxy hops are actually present at the right side of the
+ * connection chain using Express's compiled `trust proxy fn`.
+ * Never trusts leftmost client-supplied header values.
+ */
+function getTrustedProxyHopInfo(
+  req: Request,
+  config: ServerConfig,
+): { peerTrusted: boolean; trustedProtoHostHops: number } {
+  if (!config.trustProxy) {
+    return { peerTrusted: false, trustedProtoHostHops: 0 };
+  }
+  const trustFn = req.app?.get?.('trust proxy fn') as TrustProxyFn | undefined;
+  const remoteAddr = req.socket?.remoteAddress;
+  if (typeof trustFn !== 'function' || !remoteAddr || !trustFn(remoteAddr, 0)) {
+    return { peerTrusted: false, trustedProtoHostHops: 0 };
+  }
+
+  // Express's hop-count trust function trusts indices 0..N-1.
+  if (typeof config.trustProxy === 'number') {
+    return { peerTrusted: true, trustedProtoHostHops: 1 };
+  }
+
+  // For subnet/IP allowlists, walk X-Forwarded-For from right to left and only count
+  // proxies that match the configured trust predicate.
+  const rawXff = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'] : '';
+  const xffEntries = rawXff
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  let trustedCount = 1; // immediate socket peer is already verified trusted
+  for (let i = xffEntries.length - 1; i >= 0; i -= 1) {
+    if (trustFn(xffEntries[i], trustedCount)) {
+      trustedCount += 1;
+    } else {
+      break;
+    }
+  }
+  return { peerTrusted: true, trustedProtoHostHops: trustedCount };
+}
+
+function getTrustedForwardedHeaderValue(
+  req: Request,
+  config: ServerConfig,
+  headerName: 'x-forwarded-proto' | 'x-forwarded-host',
+): string | null {
+  const { peerTrusted } = getTrustedProxyHopInfo(req, config);
+  if (!peerTrusted) {
+    return null;
+  }
+  const raw = req.headers[headerName];
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return null;
+  }
+  const entries = raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (entries.length === 0) {
+    return null;
+  }
+  // Always select the rightmost entry written by the nearest trusted proxy hop,
+  // preventing clients from spoofing values prepended to the left of the header.
+  return entries[entries.length - 1];
+}
+
+export function getTrustedRequestProtocol(req: Request, config: ServerConfig): 'http' | 'https' {
+  const socketProto: 'http' | 'https' =
+    (req.socket as { encrypted?: boolean } | undefined)?.encrypted ? 'https' : 'http';
+  const forwardedProto = getTrustedForwardedHeaderValue(req, config, 'x-forwarded-proto');
+  if (forwardedProto) {
+    const lower = forwardedProto.toLowerCase();
+    if (lower === 'https' || lower === 'http') {
+      return lower;
+    }
+  }
+  return socketProto;
+}
+
+export function buildSessionCookieHeader(
+  rawToken: string,
+  req: Request,
+  config: ServerConfig,
+  maxAgeSeconds?: number,
+): string {
+  const proto = getTrustedRequestProtocol(req, config);
+  const isHttps = config.isProduction || proto === 'https';
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSeconds ?? config.sessionTtlMinutes * 60}`,
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (isHttps) {
+    parts.push('Secure', 'Partitioned');
+  }
+  return parts.join('; ');
+}
+
+export function buildClearSessionCookieHeader(req: Request, config: ServerConfig): string {
+  return buildSessionCookieHeader('', req, config, 0);
+}
+
+export function getTrustedRequestHost(req: Request, config: ServerConfig): string {
+  const forwardedHost = getTrustedForwardedHeaderValue(req, config, 'x-forwarded-host');
+  if (forwardedHost && VALID_HOST_PORT_REGEX.test(forwardedHost)) {
+    return forwardedHost;
+  }
+  const directHost = String(req.headers.host ?? '').trim();
+  return VALID_HOST_PORT_REGEX.test(directHost) ? directHost : '';
+}
+
+function isOriginAllowed(origin: string, req: Request, config: ServerConfig): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (config.allowedOrigins.includes(origin) || config.allowedOrigins.includes(parsed.origin)) {
+    return true;
+  }
+  const host = getTrustedRequestHost(req, config);
+  if (host && parsed.host.toLowerCase() === host.toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
+function validateCookieMutationOrigin(
+  req: Request,
+  config: ServerConfig,
+): { ok: true } | { ok: false; reason: string } {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (origin) {
+    if (!isOriginAllowed(origin, req, config)) {
+      return { ok: false, reason: 'Cross-origin Origin header rejected.' };
+    }
+    return { ok: true };
+  }
+
+  // Origin header absent: apply strict Sec-Fetch-Site and Referer fallback checks.
+  const secFetchSite =
+    typeof req.headers['sec-fetch-site'] === 'string'
+      ? req.headers['sec-fetch-site'].trim().toLowerCase()
+      : '';
+  const referer = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return { ok: false, reason: `Cross-site Sec-Fetch-Site (${secFetchSite}) rejected.` };
+  }
+
+  if (referer) {
+    try {
+      const refOrigin = new URL(referer).origin;
+      if (!isOriginAllowed(refOrigin, req, config)) {
+        return { ok: false, reason: 'Untrusted Referer origin rejected.' };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, reason: 'Malformed Referer header rejected.' };
+    }
+  }
+
+  if (secFetchSite === 'same-origin' || secFetchSite === 'none') {
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    reason: 'Missing Origin, Referer, and Sec-Fetch-Site headers on cookie-authenticated mutation.',
+  };
+}
+
+export function getActorLabel(req: Request): string {
+  if (req.auth?.authenticated && req.auth.user) {
+    return `${req.auth.user.globalRole}:${req.auth.user.id}`;
+  }
+  return 'unauthenticated-local-preview';
+}
+
+export function getRequestAuditWorkspaceId(req: Request): string | null {
+  if (req.auth?.authenticated) {
+    return req.auth.activeWorkspaceId ?? req.auth.user?.workspaceIds[0] ?? null;
+  }
+  return 'ws-default';
+}
+
+/**
+ * Returns the list of workspace IDs authorized for the current request for a given permission,
+ * or `null` when unrestricted (unauthenticated local preview mode or global platform_admin).
+ * Fails closed (`[]`) whenever auth is enforced and identity/membership is missing.
+ */
+export function getAuthorizedWorkspaceIds(
+  req: Request,
+  config: ServerConfig,
+  permission?: Permission,
+): string[] | null {
+  const mustEnforce = config.authEnforced || req.auth?.authenticated;
+  if (!mustEnforce) {
+    return null;
+  }
+  if (!req.auth?.authenticated || !req.auth.user) {
+    return [];
+  }
+  if (req.auth.user.globalRole === 'platform_admin') {
+    return null;
+  }
+  if (!permission) {
+    return [...req.auth.user.workspaceIds];
+  }
+  return req.auth.user.workspaceIds.filter((wsId) =>
+    hasWorkspacePermission(req.auth.user, wsId, permission),
+  );
+}
+
+export function attachAuthContext(db: DatabaseSync, config: ServerConfig): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const defaultMode = getAuthPostureLabel(config) as AuthMode;
+
+    req.auth = {
+      authenticated: false,
+      tokenSource: null,
+      authMode: defaultMode,
+      user: null,
+      session: null,
+      activeWorkspaceId: null,
+    };
+
+    const presented = extractAuthToken(req);
+    if (!presented) {
+      next();
+      return;
+    }
+
+    const lookup = getSessionByRawToken(db, presented.token);
+    if (lookup.status !== 'ok') {
+      // Never silently downgrade a presented invalid/expired/revoked session.
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: 'system:auth-middleware',
+        action: 'auth_session_rejected',
+        resourceType: 'auth_session',
+        resourceId: lookup.status,
+        details: `Rejected ${presented.source} session (${lookup.status}) on ${req.method} ${req.path}.`,
+      });
+      res.status(401).json({
+        error:
+          lookup.status === 'expired'
+            ? 'Your session has expired. Please sign in again.'
+            : lookup.status === 'revoked'
+              ? 'Your session has been revoked. Please sign in again.'
+              : 'Invalid session credentials.',
+        code: lookup.status === 'expired' ? 'SESSION_EXPIRED' : 'INVALID_SESSION',
+      });
+      return;
+    }
+
+    // Cookie-authenticated state changes MUST pass Origin/fallback and CSRF validation.
+    if (
+      presented.source === 'cookie' &&
+      MUTATING_METHODS.has(req.method.toUpperCase())
+    ) {
+      const originCheck = validateCookieMutationOrigin(req, config);
+      if (!originCheck.ok) {
+        appendServerAuditLog(db, {
+          workspaceId: lookup.session.activeWorkspaceId,
+          actor: `${lookup.user.globalRole}:${lookup.user.id}`,
+          action: 'csrf_origin_rejected',
+          resourceType: 'auth_session',
+          resourceId: lookup.session.id,
+          details: `Rejected ${req.method} ${req.path}: ${originCheck.reason}`,
+        });
+        res.status(403).json({
+          error: 'Cross-origin or unverifiable state-changing request rejected.',
+          code: 'ORIGIN_REJECTED',
+        });
+        return;
+      }
+      const csrfHeader = typeof req.headers[CSRF_HEADER_NAME] === 'string'
+        ? req.headers[CSRF_HEADER_NAME]
+        : '';
+      if (!csrfHeader || !safeTimingEqual(csrfHeader, lookup.session.csrfToken)) {
+        appendServerAuditLog(db, {
+          workspaceId: lookup.session.activeWorkspaceId,
+          actor: `${lookup.user.globalRole}:${lookup.user.id}`,
+          action: 'csrf_token_rejected',
+          resourceType: 'auth_session',
+          resourceId: lookup.session.id,
+          details: `Rejected missing or invalid CSRF token on ${req.method} ${req.path}.`,
+        });
+        res.status(403).json({
+          error: 'Missing or invalid CSRF protection token.',
+          code: 'CSRF_INVALID',
+        });
+        return;
+      }
+    }
+
+    req.auth = {
+      authenticated: true,
+      tokenSource: presented.source,
+      authMode: lookup.session.authProvider === 'oidc' ? 'oidc_session' : 'dev_local_session',
+      user: lookup.user,
+      session: lookup.session,
+      activeWorkspaceId: lookup.session.activeWorkspaceId,
+    };
+
+    next();
+  };
+}
+
+export function requireAuth(db: DatabaseSync): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.auth?.authenticated || !req.auth.user) {
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: 'anonymous',
+        action: 'authentication_required_denied',
+        resourceType: 'api_route',
+        resourceId: `${req.method} ${req.path}`,
+        details: 'Rejected unauthenticated request to a protected endpoint.',
+      });
+      res.status(401).json({
+        error: 'Authentication is required for this endpoint.',
+        code: 'UNAUTHENTICATED',
+      });
+      return;
+    }
+    next();
+  };
+}
+
+export function requirePermission(
+  db: DatabaseSync,
+  config: ServerConfig,
+  permission: Permission,
+  options?: { alwaysRequireAuth?: boolean; collectionScoped?: boolean; globalAdminOnly?: boolean },
+): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const mustEnforce =
+      Boolean(options?.alwaysRequireAuth) || config.authEnforced || req.auth?.authenticated;
+
+    if (!mustEnforce) {
+      // Unauthenticated local preview fallback (auth.configured remains false, external execution blocked).
+      next();
+      return;
+    }
+
+    if (!req.auth?.authenticated || !req.auth.user) {
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: 'anonymous',
+        action: 'authorization_denied',
+        resourceType: 'permission',
+        resourceId: permission,
+        details: `Denied unauthenticated ${req.method} ${req.path} (required ${permission}).`,
+      });
+      res.status(401).json({
+        error: 'Authentication is required to perform this action.',
+        code: 'UNAUTHENTICATED',
+      });
+      return;
+    }
+
+    // Global-only permissions and explicitly global-admin-only routes (e.g. shared governance control mutations)
+    // strictly require global platform_admin; workspace roles NEVER grant them.
+    const allowed =
+      GLOBAL_ONLY_PERMISSIONS.includes(permission) || Boolean(options?.globalAdminOnly)
+        ? req.auth.user.globalRole === 'platform_admin'
+        : options?.collectionScoped
+          ? hasAnyWorkspacePermission(req.auth.user, permission)
+          : req.auth.user.globalRole === 'platform_admin'
+            ? hasPermission(req.auth.user.globalRole, permission)
+            : hasAnyWorkspacePermission(req.auth.user, permission);
+
+    if (!allowed) {
+      appendServerAuditLog(db, {
+        workspaceId: getRequestAuditWorkspaceId(req),
+        actor: `${req.auth.user.globalRole}:${req.auth.user.id}`,
+        action: 'authorization_denied',
+        resourceType: 'permission',
+        resourceId: permission,
+        details: `Denied ${req.auth.user.globalRole} on ${req.method} ${req.path} (missing ${permission}).`,
+      });
+      res.status(403).json({
+        error: `Forbidden: role "${req.auth.user.globalRole}" lacks "${permission}" permission.`,
+        code: 'FORBIDDEN',
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+export function assertWorkspaceAccess(
+  db: DatabaseSync,
+  config: ServerConfig,
+  req: Request,
+  res: Response,
+  workspaceId: string | null | undefined,
+  requiredPermission?: Permission,
+): boolean {
+  const mustEnforce = config.authEnforced || req.auth?.authenticated;
+  if (!mustEnforce) return true;
+
+  if (!req.auth?.authenticated || !req.auth.user) {
+    res.status(401).json({
+      error: 'Authentication is required to access workspace resources.',
+      code: 'UNAUTHENTICATED',
+    });
+    return false;
+  }
+
+  if (!workspaceId) {
+    appendServerAuditLog(db, {
+      workspaceId: null,
+      actor: `${req.auth.user.globalRole}:${req.auth.user.id}`,
+      action: 'workspace_access_denied',
+      resourceType: 'workspace',
+      resourceId: 'missing',
+      details: `Denied ${req.method} ${req.path} due to missing workspace context.`,
+    });
+    res.status(403).json({
+      error: 'Forbidden: workspace context is required.',
+      code: 'WORKSPACE_FORBIDDEN',
+    });
+    return false;
+  }
+
+  const hasMembership = canAccessWorkspace(req.auth.user, workspaceId);
+  if (!hasMembership) {
+    appendServerAuditLog(db, {
+      workspaceId: getRequestAuditWorkspaceId(req),
+      actor: `${req.auth.user.globalRole}:${req.auth.user.id}`,
+      action: 'workspace_access_denied',
+      resourceType: 'workspace',
+      resourceId: workspaceId,
+      details: `Denied cross-workspace ${req.method} ${req.path} access.`,
+    });
+    res.status(403).json({
+      error: 'Forbidden: you do not have access to this workspace.',
+      code: 'WORKSPACE_FORBIDDEN',
+    });
+    return false;
+  }
+
+  if (requiredPermission && !hasWorkspacePermission(req.auth.user, workspaceId, requiredPermission)) {
+    appendServerAuditLog(db, {
+      workspaceId,
+      actor: `${req.auth.user.globalRole}:${req.auth.user.id}`,
+      action: 'authorization_denied',
+      resourceType: 'permission',
+      resourceId: requiredPermission,
+      details: `Denied ${req.method} ${req.path} in workspace ${workspaceId} (missing ${requiredPermission} for workspace role).`,
+    });
+    res.status(403).json({
+      error: `Forbidden: insufficient workspace permission ("${requiredPermission}") in workspace "${workspaceId}".`,
+      code: 'FORBIDDEN',
+    });
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Resolves the target workspace for resource creation.
+ * Never silently falls back to 'ws-default' for authenticated requests.
+ */
+export function resolveCreationWorkspaceId(
+  db: DatabaseSync,
+  config: ServerConfig,
+  req: Request,
+  res: Response,
+  requiredPermission: Permission,
+  requestedWorkspaceId?: string | null,
+): string | null {
+  const mustEnforce = config.authEnforced || req.auth?.authenticated;
+  if (!mustEnforce) {
+    return 'ws-default';
+  }
+  if (!req.auth?.authenticated || !req.auth.user) {
+    res.status(401).json({
+      error: 'Authentication is required to create workspace resources.',
+      code: 'UNAUTHENTICATED',
+    });
+    return null;
+  }
+  const targetWorkspaceId = (requestedWorkspaceId ?? req.auth.activeWorkspaceId ?? '').trim();
+  if (!targetWorkspaceId) {
+    res.status(403).json({
+      error: 'Forbidden: active workspace context is required.',
+      code: 'WORKSPACE_FORBIDDEN',
+    });
+    return null;
+  }
+  const ws = db
+    .prepare('SELECT id FROM workspaces WHERE id = ?')
+    .get(targetWorkspaceId) as { id: string } | undefined;
+  if (!ws) {
+    res.status(404).json({
+      error: `Workspace "${targetWorkspaceId}" does not exist.`,
+      code: 'WORKSPACE_NOT_FOUND',
+    });
+    return null;
+  }
+  if (!assertWorkspaceAccess(db, config, req, res, targetWorkspaceId, requiredPermission)) {
+    return null;
+  }
+  return targetWorkspaceId;
+}
+

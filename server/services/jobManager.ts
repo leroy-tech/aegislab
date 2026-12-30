@@ -13,7 +13,7 @@ import type { PythonGatewayClient } from './gatewayClient';
 export function appendServerAuditLog(
   db: DatabaseSync,
   params: {
-    workspaceId?: string;
+    workspaceId?: string | null;
     actor: string;
     action: string;
     resourceType: string;
@@ -26,7 +26,7 @@ export function appendServerAuditLog(
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     `aud-${randomUUID().slice(0, 12)}`,
-    params.workspaceId ?? 'ws-default',
+    params.workspaceId === undefined ? null : params.workspaceId,
     params.actor,
     params.action,
     params.resourceType,
@@ -61,6 +61,8 @@ export interface SubmitJobOptions {
   stepDelayMs?: number;
   /** Optional caller-supplied job ID for idempotency checks (returns 409 if reused). */
   jobId?: string;
+  /** Explicit actor label derived from authenticated request context. */
+  actor?: string;
 }
 
 interface ActiveJobEntry {
@@ -256,7 +258,7 @@ async function runJobAsync(
 
     appendServerAuditLog(db, {
       workspaceId: target.workspace_id,
-      actor: 'local-demo-operator',
+      actor: 'system:job-runner',
       action: 'assessment_job_completed_local',
       resourceType: 'assessment_job',
       resourceId: jobId,
@@ -309,10 +311,11 @@ export function submitAssessmentJob(
   // SECURITY BOUNDARY: Never execute external assessments solely on a database flag
   // while verified user identity/authentication is not configured.
   if (target.target_kind !== 'local_demo') {
+    const actorLabel = options?.actor ?? 'unauthenticated-local-preview';
     if (!config.authConfigured || !config.externalAssessmentsPermitted) {
       appendServerAuditLog(db, {
         workspaceId: target.workspace_id,
-        actor: 'local-session:unauthenticated',
+        actor: actorLabel,
         action: 'job_blocked_external_auth_required',
         resourceType: 'target',
         resourceId: target.id,
@@ -343,10 +346,17 @@ export function submitAssessmentJob(
   let resolvedSuiteId: string | null = null;
   if (input.suiteId) {
     const suite = db
-      .prepare('SELECT id FROM assessment_suites WHERE id = ?')
-      .get(input.suiteId) as { id: string } | undefined;
+      .prepare('SELECT id, workspace_id FROM assessment_suites WHERE id = ?')
+      .get(input.suiteId) as { id: string; workspace_id: string } | undefined;
     if (!suite) {
       throw new JobExecutionError(404, 'SUITE_NOT_FOUND', `Assessment suite "${input.suiteId}" not found.`);
+    }
+    if (!suite.workspace_id || suite.workspace_id !== target.workspace_id) {
+      throw new JobExecutionError(
+        403,
+        'WORKSPACE_FORBIDDEN',
+        'Forbidden: suite and target must belong to the same workspace.',
+      );
     }
     resolvedSuiteId = suite.id;
   }
@@ -365,7 +375,7 @@ export function submitAssessmentJob(
     target.id,
     resolvedSuiteId,
     input.mode,
-    'local-demo-operator',
+    options?.actor ?? 'unauthenticated-local-preview',
     JSON.stringify(uniqueEngines),
     JSON.stringify(input.categories),
     input.moduleId,
@@ -391,7 +401,7 @@ export function submitAssessmentJob(
 
   appendServerAuditLog(db, {
     workspaceId: target.workspace_id,
-    actor: 'local-demo-operator',
+    actor: options?.actor ?? 'unauthenticated-local-preview',
     action: 'assessment_job_queued',
     resourceType: 'assessment_job',
     resourceId: jobId,
@@ -441,6 +451,7 @@ export async function cancelAssessmentJob(
   db: DatabaseSync,
   jobId: string,
   gateway?: PythonGatewayClient,
+  actor = 'unauthenticated-local-preview',
 ): Promise<AssessmentJobRecord> {
   const existing = getJobById(db, jobId);
   if (!existing) {
@@ -495,7 +506,7 @@ export async function cancelAssessmentJob(
 
   appendServerAuditLog(db, {
     workspaceId: existing.workspaceId,
-    actor: 'local-session',
+    actor,
     action: 'assessment_job_cancelled',
     resourceType: 'assessment_job',
     resourceId: jobId,

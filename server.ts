@@ -3,7 +3,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import { loadServerConfig } from './server/config';
+import { getAuthPostureLabel, loadServerConfig, validateStartupConfig } from './server/config';
 import { listUserTables, openSqliteDatabase } from './server/db/client';
 import { runMigrations } from './server/db/migrate';
 import { seedDatabase } from './server/db/seed';
@@ -13,6 +13,10 @@ import { reconcileOrphanedLocalJobs } from './server/services/jobManager';
 
 async function bootstrapServer() {
   const config = loadServerConfig();
+  validateStartupConfig(config);
+  for (const warning of config.configWarnings) {
+    console.warn(`[AegisLab Security Warning] ${warning}`);
+  }
   const connection = openSqliteDatabase(config.sqliteDbPath);
   const migrationResult = runMigrations(connection.db);
   seedDatabase(connection.db);
@@ -25,6 +29,9 @@ async function bootstrapServer() {
 
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', config.trustProxy);
+  // Capture exact raw bytes on webhook intake BEFORE JSON parsing so HMAC verification is exact.
+  app.use('/api/cicd/webhooks', express.raw({ type: '*/*', limit: config.webhook.maxPayloadBytes }));
   app.use(express.json({ limit: '1mb' }));
 
   // Minimal security headers without blocking iframe preview rendering
@@ -39,8 +46,10 @@ async function bootstrapServer() {
     const origin = req.headers.origin;
     if (origin && config.allowedOrigins.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-CSRF-Token');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -57,7 +66,21 @@ async function bootstrapServer() {
   });
 
   // Error handler preventing stack leaks to clients
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: Error & { type?: string; status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      res.status(413).json({
+        error: 'Request payload exceeds the maximum allowed size.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+      return;
+    }
+    if (err?.type === 'entity.parse.failed') {
+      res.status(400).json({
+        error: 'Malformed JSON request body.',
+        code: 'INVALID_JSON',
+      });
+      return;
+    }
     console.error('[AegisLab API Error]', err.message);
     res.status(500).json({ error: 'Unexpected server error.', code: 'INTERNAL_ERROR' });
   });
@@ -81,7 +104,13 @@ async function bootstrapServer() {
   const server = app.listen(config.port, config.host, () => {
     console.log(
       `AegisLab Unified server listening on http://${config.host}:${config.port} ` +
-        `(${tables.length} SQLite tables, ${migrationResult.totalApplied} migrations applied, auth=${config.authConfigured ? 'configured' : 'local_demo_only'})`,
+        `(${tables.length} SQLite tables, ${migrationResult.totalApplied} migrations applied, ` +
+        `authMode=${getAuthPostureLabel(config)}, authEnforced=${config.authEnforced}, ` +
+        `authConfigured=${config.authConfigured}, oidcConfigured=${config.oidc.configured}, ` +
+        `oidcPartial=${config.oidcPartialConfigured}, devAuthEnabled=${config.devAuthEnabled}, ` +
+        `webhookConfigured=${config.webhook.configured}, ` +
+        `externalAssessments=${config.externalAssessmentsPermitted ? 'enabled' : 'disabled'}, ` +
+        `trustProxy=${String(config.trustProxy)})`,
     );
   });
 

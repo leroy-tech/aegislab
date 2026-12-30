@@ -141,8 +141,8 @@ describe('Phase 2B finding triage, remediation, and retest lifecycle', () => {
       database: { tableCount: number; migrationsApplied: number };
       auth: { configured: boolean; externalAssessmentsPermitted: boolean };
     };
-    assert.equal(health.database.tableCount, 19);
-    assert.equal(health.database.migrationsApplied, 3);
+    assert.equal(health.database.tableCount, 26);
+    assert.equal(health.database.migrationsApplied, 5);
     assert.equal(health.auth.configured, false);
     assert.equal(health.auth.externalAssessmentsPermitted, false);
 

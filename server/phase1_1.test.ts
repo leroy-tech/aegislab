@@ -26,6 +26,30 @@ function makeConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
     pythonGatewayToken: null,
     allowedOrigins: [],
     authConfigured: false,
+    authEnforced: false,
+    devAuthEnabled: false,
+    sessionTtlMinutes: 480,
+    oidc: {
+      issuerUrl: null,
+      clientId: null,
+      clientSecret: null,
+      redirectUri: null,
+      configured: false,
+    },
+    webhook: {
+      enabled: false,
+      hmacSecret: null,
+      maxSkewSeconds: 300,
+      maxPayloadBytes: 256 * 1024,
+      configured: false,
+    },
+    trustProxy: false,
+    trustProxyInvalidReason: null,
+    devAuthAllowedWorkspaceIds: ['ws-default'],
+    oidcPartialConfigured: false,
+    webhookInvalidConfigReason: null,
+    configWarnings: [],
+    configFatalErrors: [],
     externalAssessmentsPermitted: false,
     ...overrides,
   };
@@ -318,8 +342,8 @@ describe('Phase 1.1 — Express API integration (SSRF, 202 jobs, findings DTO, a
       database: { tableCount: number; migrationsApplied: number };
       auth: { configured: boolean; externalAssessmentsPermitted: boolean };
     };
-    assert.equal(health.database.tableCount, 19);
-    assert.equal(health.database.migrationsApplied, 3);
+    assert.equal(health.database.tableCount, 26);
+    assert.equal(health.database.migrationsApplied, 5);
     assert.equal(health.auth.configured, false);
     assert.equal(health.auth.externalAssessmentsPermitted, false);
 

@@ -16,6 +16,7 @@ export const OperatingModeSchema = z.enum(['unified', 'individual']);
 export const TargetKindSchema = z.enum(['local_demo', 'authorised_external']);
 
 export const CreateTargetSchema = z.object({
+  workspaceId: z.string().trim().min(1).max(120).optional(),
   name: z.string().trim().min(2).max(120),
   targetKind: TargetKindSchema,
   endpointReference: z.string().trim().min(3).max(300),
@@ -25,6 +26,7 @@ export const CreateTargetSchema = z.object({
 });
 
 export const CreateSuiteSchema = z.object({
+  workspaceId: z.string().trim().min(1).max(120).optional(),
   name: z.string().trim().min(3).max(120),
   moduleId: z.string().trim().min(1).max(80).default('unified-intelligence-core'),
   description: z.string().trim().max(500).default(''),
@@ -48,7 +50,7 @@ export const UpdateFindingStatusSchema = z.object({
 
 export const CreateFindingNoteSchema = z.object({
   note: z.string().trim().min(3).max(2000),
-  author: z.string().trim().min(1).max(80).default('local-session'),
+  author: z.string().trim().min(1).max(80).default('unauthenticated-local-preview'),
 });
 
 export const RemediationPrioritySchema = z.enum(['critical', 'high', 'medium', 'low']);
@@ -58,6 +60,7 @@ export const RemediationStatusSchema = z.enum([
   'in_progress',
   'awaiting_retest',
   'verified_closed',
+  'reopened',
 ]);
 
 const IsoDateSchema = z
@@ -89,12 +92,201 @@ export const ReopenRemediationSchema = z.object({
   reason: z.string().trim().min(3).max(1000).default('Reopened for further remediation.'),
 });
 
+const OptionalSha256Schema = z
+  .string()
+  .trim()
+  .regex(/^[a-fA-F0-9]{64}$/, 'datasetSha256 must be a valid 64-character SHA-256 hex digest.')
+  .nullable()
+  .optional();
+
+const OptionalDatasetMetadataSchema = z
+  .record(z.string().max(64), z.union([z.string().max(240), z.number(), z.boolean(), z.null()]))
+  .nullable()
+  .optional();
+
 export const CreateExperimentSchema = z.object({
+  workspaceId: z.string().trim().min(1).max(120).optional(),
   title: z.string().trim().min(3).max(140),
   hypothesis: z.string().trim().min(10).max(1000),
   targetCategory: z.string().trim().min(2).max(80),
   enginesPlanned: z.array(EngineIdSchema).min(1).max(6),
   datasetRef: z.string().trim().max(240).default(''),
+  datasetSha256: OptionalSha256Schema,
+  datasetMetadata: OptionalDatasetMetadataSchema,
+});
+
+export const RiskSeveritySchema = z.enum(['critical', 'high', 'medium', 'low', 'informational']);
+
+export const SentinelStatusSchema = z.enum(['open', 'investigating', 'contained', 'closed']);
+
+export const CreateSentinelCaseSchema = z.object({
+  workspaceId: z.string().trim().min(1).max(120).optional(),
+  title: z.string().trim().min(3).max(160),
+  severity: RiskSeveritySchema,
+  assignee: z.string().trim().min(2).max(120).default('Unassigned SOC Analyst'),
+  sourceEngine: EngineIdSchema.default('native'),
+  summary: z.string().trim().min(10).max(2000),
+  linkedFindingId: z.string().trim().min(1).max(120).nullable().optional(),
+});
+
+export const UpdateSentinelCaseSchema = z
+  .object({
+    title: z.string().trim().min(3).max(160).optional(),
+    severity: RiskSeveritySchema.optional(),
+    status: SentinelStatusSchema.optional(),
+    assignee: z.string().trim().min(2).max(120).optional(),
+    summary: z.string().trim().min(10).max(2000).optional(),
+    linkedFindingId: z.string().trim().min(1).max(120).nullable().optional(),
+  })
+  .refine((val) => Object.keys(val).length > 0, {
+    message: 'Provide at least one Sentinel case field to update.',
+  });
+
+export const AppendSentinelTimelineSchema = z.object({
+  event: z.string().trim().min(3).max(1000),
+  actor: z.string().trim().min(1).max(80).default('unauthenticated-local-preview'),
+});
+
+export const LinkSentinelFindingSchema = z.object({
+  findingId: z.string().trim().min(1).max(120),
+});
+
+export const ResearchStatusSchema = z.enum(['draft', 'ready', 'archived']);
+
+export const UpdateExperimentSchema = z
+  .object({
+    title: z.string().trim().min(3).max(140).optional(),
+    hypothesis: z.string().trim().min(10).max(1000).optional(),
+    targetCategory: z.string().trim().min(2).max(80).optional(),
+    enginesPlanned: z.array(EngineIdSchema).min(1).max(6).optional(),
+    datasetRef: z.string().trim().max(240).optional(),
+    datasetSha256: OptionalSha256Schema,
+    datasetMetadata: OptionalDatasetMetadataSchema,
+    status: ResearchStatusSchema.optional(),
+  })
+  .refine((val) => Object.keys(val).length > 0, {
+    message: 'Provide at least one experiment field to update.',
+  });
+
+export const CreateExperimentNoteSchema = z.object({
+  note: z.string().trim().min(3).max(2000),
+  author: z.string().trim().min(1).max(80).default('unauthenticated-local-preview'),
+});
+
+export const LinkExperimentJobSchema = z.object({
+  jobId: z.string().trim().min(1).max(120),
+});
+
+export const CicdTriggerTypeSchema = z.enum([
+  'pull_request',
+  'main_merge',
+  'scheduled_nightly',
+  'manual_cli',
+]);
+
+export const CicdExportFormatSchema = z.enum(['sarif', 'json', 'both']);
+
+export const CreateCicdPolicySchema = z.object({
+  workspaceId: z.string().trim().min(1).max(120).optional(),
+  name: z.string().trim().min(3).max(140),
+  triggerType: CicdTriggerTypeSchema,
+  failSeverityThreshold: RiskSeveritySchema,
+  requiredEngines: z.array(EngineIdSchema).min(1).max(6),
+  exportFormat: CicdExportFormatSchema.default('sarif'),
+  enabled: z.boolean().default(false),
+  notes: z.string().trim().max(1000).default(''),
+});
+
+export const UpdateCicdPolicySchema = z
+  .object({
+    name: z.string().trim().min(3).max(140).optional(),
+    triggerType: CicdTriggerTypeSchema.optional(),
+    failSeverityThreshold: RiskSeveritySchema.optional(),
+    requiredEngines: z.array(EngineIdSchema).min(1).max(6).optional(),
+    exportFormat: CicdExportFormatSchema.optional(),
+    enabled: z.boolean().optional(),
+    notes: z.string().trim().max(1000).optional(),
+  })
+  .refine((val) => Object.keys(val).length > 0, {
+    message: 'Provide at least one CI/CD policy field to update.',
+  });
+
+export const LocalCicdEventSchema = z.object({
+  policyId: z.string().trim().min(1).max(120),
+  eventType: z.enum([
+    'pull_request',
+    'main_merge',
+    'scheduled_nightly',
+    'manual_cli',
+    'local_evaluation',
+  ]),
+  idempotencyKey: z.string().trim().min(4).max(160),
+  commitSha: z
+    .string()
+    .trim()
+    .regex(/^[a-fA-F0-9]{7,40}$/, 'commitSha must be a 7-40 character hex string.')
+    .optional(),
+  branch: z.string().trim().min(1).max(120).optional(),
+  summary: z.string().trim().max(500).default(''),
+});
+
+export const GovernanceStatusSchema = z.enum(['planned', 'partial', 'mapped', 'reviewed']);
+
+export const CreateGovernanceControlSchema = z.object({
+  framework: z.string().trim().min(2).max(80),
+  controlCode: z.string().trim().min(1).max(40),
+  title: z.string().trim().min(3).max(180),
+  domain: z.string().trim().min(2).max(100),
+  status: GovernanceStatusSchema.default('planned'),
+});
+
+export const UpdateGovernanceControlSchema = z
+  .object({
+    framework: z.string().trim().min(2).max(80).optional(),
+    controlCode: z.string().trim().min(1).max(40).optional(),
+    title: z.string().trim().min(3).max(180).optional(),
+    domain: z.string().trim().min(2).max(100).optional(),
+    status: GovernanceStatusSchema.optional(),
+    reviewNote: z.string().trim().max(1000).optional(),
+  })
+  .refine((val) => Object.keys(val).length > 0, {
+    message: 'Provide at least one governance control field to update.',
+  });
+
+export const CreateGovernanceEvidenceLinkSchema = z.object({
+  findingId: z.string().trim().min(1).max(120).nullable().optional(),
+  workspaceId: z.string().trim().min(1).max(120).optional(),
+  evidenceNote: z.string().trim().min(3).max(1500),
+});
+
+export const UserRoleSchema = z.enum([
+  'platform_admin',
+  'security_analyst',
+  'researcher',
+  'developer',
+  'readonly_auditor',
+]);
+
+export const DevSessionSchema = z.object({
+  email: z.string().trim().email().max(160),
+  displayName: z.string().trim().min(2).max(120),
+  role: UserRoleSchema,
+  workspaceId: z.string().trim().min(1).max(120).optional(),
+});
+
+export const UpdateUserRoleSchema = z.object({
+  role: UserRoleSchema,
+});
+
+export const CreateWorkspaceSchema = z.object({
+  slug: z
+    .string()
+    .trim()
+    .min(2)
+    .max(64)
+    .regex(/^[a-z0-9-]+$/, 'Workspace slug may only contain lowercase letters, numbers, and hyphens.'),
+  name: z.string().trim().min(2).max(120),
+  defaultOperatingMode: OperatingModeSchema.default('unified'),
 });
 
 const BLOCKED_HOSTNAMES = new Set([

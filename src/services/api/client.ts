@@ -1,17 +1,30 @@
 import type {
   AssessmentJobRecord,
   AssessmentSuiteRecord,
+  AuthStatusResponse,
+  AuthUser,
+  CicdExportFormat,
+  CicdGateEvaluationResult,
   CicdPolicyRecord,
+  CicdTriggerType,
+  CicdWebhookEventRecord,
   EngineDescriptor,
+  EngineId,
   FindingInvestigationNote,
+  GovernanceControlRecord,
+  GovernanceStatus,
   NormalizedFinding,
   OperatingMode,
   PersistedIntelligenceSummary,
+  Phase2COperationsSummary,
   RemediationItemRecord,
   RemediationPriority,
   RemediationStatus,
   ResearchExperimentRecord,
+  ResearchExperimentStatus,
+  RiskSeverity,
   SentinelCaseRecord,
+  SentinelCaseStatus,
   TargetRecord,
   WorkspaceRecord,
 } from '../../types/domain';
@@ -32,13 +45,33 @@ export class ApiError extends Error {
   }
 }
 
+let inMemoryCsrfToken: string | null = null;
+let onSessionExpiredCallback: (() => void) | null = null;
+
+export function setApiCsrfToken(token: string | null): void {
+  inMemoryCsrfToken = token;
+}
+
+export function setApiSessionExpiredHandler(handler: (() => void) | null): void {
+  onSessionExpiredCallback = handler;
+}
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (inMemoryCsrfToken && MUTATING_METHODS.has(method)) {
+    headers['X-CSRF-Token'] = inMemoryCsrfToken;
+  }
+
   const response = await fetch(path, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+    credentials: 'same-origin',
     ...init,
+    headers,
   });
 
   const text = await response.text();
@@ -51,6 +84,13 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const errorBody = parsed as { error?: string; code?: string } | null;
+    if (
+      response.status === 401 &&
+      (errorBody?.code === 'SESSION_EXPIRED' || errorBody?.code === 'INVALID_SESSION')
+    ) {
+      inMemoryCsrfToken = null;
+      onSessionExpiredCallback?.();
+    }
     throw new ApiError(
       response.status,
       errorBody?.error ?? `Request failed (${response.status})`,
@@ -68,11 +108,21 @@ export interface BackendHealthSnapshot {
     pathLabel: string;
     tableCount: number;
     migrationsApplied: number;
+    foreignKeysOk?: boolean;
   };
   auth: {
     configured: boolean;
+    enforced?: boolean;
+    oidcConfigured?: boolean;
+    devAuthEnabled?: boolean;
     externalAssessmentsPermitted: boolean;
     mode: string;
+  };
+  webhook?: {
+    enabled: boolean;
+    configured: boolean;
+    maxSkewSeconds: number;
+    maxPayloadBytes: number;
   };
   pythonGateway: {
     configured: boolean;
@@ -84,6 +134,28 @@ export interface BackendHealthSnapshot {
 
 export const apiClient = {
   getHealth: () => requestJson<BackendHealthSnapshot>('/api/health'),
+  getAuthStatus: () => requestJson<AuthStatusResponse>('/api/auth/status'),
+  getMe: () => requestJson<AuthStatusResponse>('/api/auth/me'),
+  createDevSession: (payload: {
+    email: string;
+    displayName: string;
+    role: import('../../utils/authPolicy').UserRole;
+    workspaceId?: string;
+  }) =>
+    requestJson<AuthStatusResponse>('/api/auth/dev-session', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logout: () =>
+    requestJson<{ loggedOut: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    }),
+  listUsers: () => requestJson<{ users: AuthUser[] }>('/api/auth/users'),
+  updateUserRole: (userId: string, role: import('../../utils/authPolicy').UserRole) =>
+    requestJson<{ user: AuthUser }>(`/api/auth/users/${encodeURIComponent(userId)}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    }),
   getWorkspaces: () => requestJson<{ workspaces: WorkspaceRecord[] }>('/api/workspaces'),
   getEngines: () =>
     requestJson<{
@@ -239,9 +311,83 @@ export const apiClient = {
     ),
   getIntelligenceSummary: () =>
     requestJson<{ summary: PersistedIntelligenceSummary }>('/api/intelligence/summary'),
-  getSentinelCases: () => requestJson<{ cases: SentinelCaseRecord[] }>('/api/sentinel/cases'),
-  getResearchExperiments: () =>
-    requestJson<{ experiments: ResearchExperimentRecord[] }>('/api/research/experiments'),
+  getOperationsSummary: () =>
+    requestJson<{ summary: Phase2COperationsSummary }>('/api/intelligence/operations-summary'),
+  // Sentinel
+  getSentinelCases: (filters?: {
+    q?: string;
+    status?: string;
+    severity?: string;
+    sourceEngine?: string;
+  }) => {
+    const params = new URLSearchParams();
+    if (filters?.q) params.set('q', filters.q);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.severity) params.set('severity', filters.severity);
+    if (filters?.sourceEngine) params.set('sourceEngine', filters.sourceEngine);
+    const qs = params.toString();
+    return requestJson<{ cases: SentinelCaseRecord[] }>(`/api/sentinel/cases${qs ? `?${qs}` : ''}`);
+  },
+  getSentinelCase: (caseId: string) =>
+    requestJson<{ case: SentinelCaseRecord }>(`/api/sentinel/cases/${encodeURIComponent(caseId)}`),
+  createSentinelCase: (payload: {
+    title: string;
+    severity: RiskSeverity;
+    assignee: string;
+    sourceEngine: EngineId;
+    summary: string;
+    linkedFindingId?: string | null;
+  }) =>
+    requestJson<{ case: SentinelCaseRecord }>('/api/sentinel/cases', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSentinelCase: (
+    caseId: string,
+    payload: {
+      title?: string;
+      severity?: RiskSeverity;
+      status?: SentinelCaseStatus;
+      assignee?: string;
+      summary?: string;
+      linkedFindingId?: string | null;
+    },
+  ) =>
+    requestJson<{ case: SentinelCaseRecord }>(`/api/sentinel/cases/${encodeURIComponent(caseId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  appendSentinelTimeline: (caseId: string, event: string, actor = 'local-session') =>
+    requestJson<{ case: SentinelCaseRecord }>(
+      `/api/sentinel/cases/${encodeURIComponent(caseId)}/timeline`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ event, actor }),
+      },
+    ),
+  linkSentinelFinding: (caseId: string, findingId: string) =>
+    requestJson<{ case: SentinelCaseRecord }>(
+      `/api/sentinel/cases/${encodeURIComponent(caseId)}/findings`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ findingId }),
+      },
+    ),
+  // Research Lab
+  getResearchExperiments: (filters?: { q?: string; status?: string; category?: string }) => {
+    const params = new URLSearchParams();
+    if (filters?.q) params.set('q', filters.q);
+    if (filters?.status) params.set('status', filters.status);
+    if (filters?.category) params.set('category', filters.category);
+    const qs = params.toString();
+    return requestJson<{ experiments: ResearchExperimentRecord[] }>(
+      `/api/research/experiments${qs ? `?${qs}` : ''}`,
+    );
+  },
+  getResearchExperiment: (experimentId: string) =>
+    requestJson<{ experiment: ResearchExperimentRecord }>(
+      `/api/research/experiments/${encodeURIComponent(experimentId)}`,
+    ),
   createResearchExperiment: (payload: {
     title: string;
     hypothesis: string;
@@ -253,7 +399,169 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateResearchExperiment: (
+    experimentId: string,
+    payload: {
+      title?: string;
+      hypothesis?: string;
+      targetCategory?: string;
+      enginesPlanned?: EngineId[];
+      datasetRef?: string;
+      status?: ResearchExperimentStatus;
+    },
+  ) =>
+    requestJson<{ experiment: ResearchExperimentRecord }>(
+      `/api/research/experiments/${encodeURIComponent(experimentId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  addExperimentNote: (experimentId: string, note: string, author = 'local-session') =>
+    requestJson<{ experiment: ResearchExperimentRecord }>(
+      `/api/research/experiments/${encodeURIComponent(experimentId)}/notes`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ note, author }),
+      },
+    ),
+  linkExperimentJob: (experimentId: string, jobId: string) =>
+    requestJson<{ experiment: ResearchExperimentRecord }>(
+      `/api/research/experiments/${encodeURIComponent(experimentId)}/jobs`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ jobId }),
+      },
+    ),
+  // CI/CD & DevSecOps
   getCicdPolicies: () => requestJson<{ policies: CicdPolicyRecord[] }>('/api/cicd/policies'),
+  getCicdPolicy: (policyId: string) =>
+    requestJson<{ policy: CicdPolicyRecord; events: CicdWebhookEventRecord[] }>(
+      `/api/cicd/policies/${encodeURIComponent(policyId)}`,
+    ),
+  createCicdPolicy: (payload: {
+    name: string;
+    triggerType: CicdTriggerType;
+    failSeverityThreshold: RiskSeverity;
+    requiredEngines: EngineId[];
+    exportFormat: CicdExportFormat;
+    enabled: boolean;
+    notes: string;
+  }) =>
+    requestJson<{ policy: CicdPolicyRecord }>('/api/cicd/policies', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateCicdPolicy: (
+    policyId: string,
+    payload: {
+      name?: string;
+      triggerType?: CicdTriggerType;
+      failSeverityThreshold?: RiskSeverity;
+      requiredEngines?: EngineId[];
+      exportFormat?: CicdExportFormat;
+      enabled?: boolean;
+      notes?: string;
+    },
+  ) =>
+    requestJson<{ policy: CicdPolicyRecord }>(
+      `/api/cicd/policies/${encodeURIComponent(policyId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  evaluateCicdPolicy: (policyId: string) =>
+    requestJson<{ evaluation: CicdGateEvaluationResult; event: CicdWebhookEventRecord }>(
+      `/api/cicd/policies/${encodeURIComponent(policyId)}/evaluate`,
+      { method: 'POST' },
+    ),
+  getCicdEvents: (policyId?: string) => {
+    const qs = policyId ? `?policyId=${encodeURIComponent(policyId)}` : '';
+    return requestJson<{ events: CicdWebhookEventRecord[] }>(`/api/cicd/events${qs}`);
+  },
+  recordLocalCicdEvent: (payload: {
+    policyId: string;
+    eventType: 'pull_request' | 'main_merge' | 'scheduled_nightly' | 'manual_cli' | 'local_evaluation';
+    idempotencyKey: string;
+    commitSha?: string;
+    branch?: string;
+    summary?: string;
+  }) =>
+    requestJson<{ event: CicdWebhookEventRecord; evaluation: CicdGateEvaluationResult }>(
+      '/api/cicd/events/local',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  getCicdSarif: () => requestJson<Record<string, unknown>>('/api/cicd/sarif'),
+  // Governance
+  getGovernanceControls: (filters?: {
+    q?: string;
+    framework?: string;
+    domain?: string;
+    status?: string;
+  }) => {
+    const params = new URLSearchParams();
+    if (filters?.q) params.set('q', filters.q);
+    if (filters?.framework) params.set('framework', filters.framework);
+    if (filters?.domain) params.set('domain', filters.domain);
+    if (filters?.status) params.set('status', filters.status);
+    const qs = params.toString();
+    return requestJson<{ controls: GovernanceControlRecord[] }>(
+      `/api/governance/controls${qs ? `?${qs}` : ''}`,
+    );
+  },
+  getGovernanceControl: (controlId: string) =>
+    requestJson<{ control: GovernanceControlRecord }>(
+      `/api/governance/controls/${encodeURIComponent(controlId)}`,
+    ),
+  createGovernanceControl: (payload: {
+    framework: string;
+    controlCode: string;
+    title: string;
+    domain: string;
+    status?: GovernanceStatus;
+  }) =>
+    requestJson<{ control: GovernanceControlRecord }>('/api/governance/controls', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateGovernanceControl: (
+    controlId: string,
+    payload: {
+      framework?: string;
+      controlCode?: string;
+      title?: string;
+      domain?: string;
+      status?: GovernanceStatus;
+      reviewNote?: string;
+    },
+  ) =>
+    requestJson<{ control: GovernanceControlRecord }>(
+      `/api/governance/controls/${encodeURIComponent(controlId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  addGovernanceEvidence: (
+    controlId: string,
+    payload: { findingId?: string | null; evidenceNote: string },
+  ) =>
+    requestJson<{ control: GovernanceControlRecord; linkId: string }>(
+      `/api/governance/controls/${encodeURIComponent(controlId)}/evidence`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteGovernanceEvidence: (linkId: string) =>
+    requestJson<{ deleted: boolean; id: string; control: GovernanceControlRecord | null }>(
+      `/api/governance/evidence/${encodeURIComponent(linkId)}`,
+      { method: 'DELETE' },
+    ),
   getAuditLogs: () =>
     requestJson<{
       logs: Array<{

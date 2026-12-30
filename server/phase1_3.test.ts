@@ -25,6 +25,30 @@ const LOCAL_CONFIG: ServerConfig = {
   isProduction: false,
   sqliteDbPath: ':memory:',
   authConfigured: false,
+  authEnforced: false,
+  devAuthEnabled: false,
+  sessionTtlMinutes: 480,
+  oidc: {
+    issuerUrl: null,
+    clientId: null,
+    clientSecret: null,
+    redirectUri: null,
+    configured: false,
+  },
+  webhook: {
+    enabled: false,
+    hmacSecret: null,
+    maxSkewSeconds: 300,
+    maxPayloadBytes: 256 * 1024,
+    configured: false,
+  },
+  trustProxy: false,
+  trustProxyInvalidReason: null,
+  devAuthAllowedWorkspaceIds: ['ws-default'],
+  oidcPartialConfigured: false,
+  webhookInvalidConfigReason: null,
+  configWarnings: [],
+  configFatalErrors: [],
   externalAssessmentsPermitted: false,
   pythonGatewayUrl: null,
   pythonGatewayToken: null,
@@ -76,7 +100,7 @@ test('Migration 003 preserves existing 001/002 rows and foreign keys while addin
       .run('002', '002_add_not_run_outcome.sql', computeSha256(sql002), '2026-01-01');
 
     const res = runMigrations(conn.db);
-    assert.deepEqual(res.appliedVersions, ['003']);
+    assert.deepEqual(res.appliedVersions, ['003', '004', '005']);
 
     const preserved = getJobById(conn.db, 'job-pre-003');
     assert.ok(preserved);

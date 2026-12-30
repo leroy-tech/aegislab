@@ -3,7 +3,7 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { ENGINE_DESCRIPTORS } from '../../src/data/engines';
 import { listUserTables } from '../db/client';
-import type { ServerConfig } from '../config';
+import { getAuthPostureLabel, type ServerConfig } from '../config';
 import type { PythonGatewayClient } from '../services/gatewayClient';
 import {
   appendServerAuditLog,
@@ -18,6 +18,7 @@ import {
   summarizePersistedIntelligence,
 } from '../../src/utils/triageLifecycle';
 import {
+  appendFindingInvestigationNote,
   findingHasVerifiedLiveRetest,
   getFindingById,
   getRemediationById,
@@ -27,16 +28,84 @@ import {
   remediationHasVerifiedLiveRetest,
 } from '../services/remediationService';
 import {
+  buildSarifExport,
+  checkResearchStatusTransition,
+  checkSentinelStatusTransition,
+} from '../../src/utils/operationsLifecycle';
+import {
+  appendResearchExperimentNote,
+  appendSentinelTimelineEntry,
+  computeCicdPayloadSha256,
+  evaluatePolicyAgainstDatabase,
+  getCicdPolicyById,
+  getGovernanceControlById,
+  getPhase2COperationsSummary,
+  getResearchExperimentById,
+  getSentinelCaseById,
+  linkResearchExperimentJob,
+  linkSentinelCaseFinding,
+  listCicdPolicies,
+  listCicdWebhookEvents,
+  listGovernanceControls,
+  listResearchExperiments,
+  listSentinelCases,
+  recordCicdEventAtomic,
+} from '../services/operationsService';
+import {
+  AuthServiceError,
+  buildOidcAuthorizationRequest,
+  createDevLocalSession,
+  getAuthStatusSnapshot,
+  listUsers,
+  revokeSession,
+  setWorkspaceMembershipRole,
+  updateUserRole,
+} from '../services/authService';
+import {
+  assertWorkspaceAccess,
+  attachAuthContext,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  getActorLabel,
+  getAuthorizedWorkspaceIds,
+  requireAuth,
+  requirePermission,
+  resolveCreationWorkspaceId,
+} from '../middleware/authRbac';
+import {
+  SignedWebhookPayloadSchema,
+  verifyWebhookRequest,
+  WEBHOOK_IDEMPOTENCY_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
+} from '../services/webhookSecurity';
+import {
+  AppendSentinelTimelineSchema,
+  CreateCicdPolicySchema,
+  CreateExperimentNoteSchema,
   CreateExperimentSchema,
   CreateFindingNoteSchema,
+  CreateGovernanceControlSchema,
+  CreateGovernanceEvidenceLinkSchema,
   CreateJobSchema,
   CreateRemediationSchema,
+  CreateSentinelCaseSchema,
   CreateSuiteSchema,
   CreateTargetSchema,
+  CreateWorkspaceSchema,
+  DevSessionSchema,
   formatZodError,
+  LinkExperimentJobSchema,
+  LinkSentinelFindingSchema,
+  LocalCicdEventSchema,
   ReopenRemediationSchema,
+  UpdateCicdPolicySchema,
+  UpdateExperimentSchema,
   UpdateFindingStatusSchema,
+  UpdateGovernanceControlSchema,
   UpdateRemediationSchema,
+  UpdateSentinelCaseSchema,
+  UpdateUserRoleSchema,
   validateSafeExternalUrlWithDns,
 } from '../validation';
 
@@ -48,11 +117,15 @@ export function createApiRouter(
 ): Router {
   const router = Router();
 
+  // Resolve cookie/Bearer session and validate Origin/CSRF on cookie mutations.
+  router.use(attachAuthContext(db, config));
+
   router.get('/health', async (_req, res) => {
     const tables = listUserTables(db);
     const migRow = db
       .prepare('SELECT COUNT(*) AS count FROM schema_migrations')
       .get() as { count: number };
+    const fkIssues = db.prepare('PRAGMA foreign_key_check').all() as Array<unknown>;
     const gatewayHealth = await gateway.checkHealth();
 
     res.json({
@@ -62,16 +135,147 @@ export function createApiRouter(
         pathLabel: config.sqliteDbPath.endsWith(':memory:') ? ':memory:' : 'local SQLite file',
         tableCount: tables.length,
         migrationsApplied: migRow.count,
+        foreignKeysOk: fkIssues.length === 0,
       },
       auth: {
         configured: config.authConfigured,
+        enforced: config.authEnforced,
+        oidcConfigured: config.oidc.configured,
+        oidcPartialConfigured: config.oidcPartialConfigured,
+        devAuthEnabled: config.devAuthEnabled,
+        trustProxyEnabled: Boolean(config.trustProxy),
         externalAssessmentsPermitted: config.externalAssessmentsPermitted,
-        mode: 'local_demo_only_until_auth_configured',
+        mode: getAuthPostureLabel(config),
+      },
+      webhook: {
+        enabled: config.webhook.enabled,
+        configured: config.webhook.configured,
+        invalidConfig: Boolean(config.webhookInvalidConfigReason),
+        maxSkewSeconds: config.webhook.maxSkewSeconds,
+        maxPayloadBytes: config.webhook.maxPayloadBytes,
       },
       pythonGateway: gatewayHealth,
       timestamp: new Date().toISOString(),
     });
   });
+
+  // ---------- Authentication & RBAC ----------
+
+  router.get('/auth/status', (req, res) => {
+    res.json(
+      getAuthStatusSnapshot(config, {
+        authenticated: req.auth.authenticated,
+        user: req.auth.user,
+        session: req.auth.session,
+        activeWorkspaceId: req.auth.activeWorkspaceId,
+      }),
+    );
+  });
+
+  router.get('/auth/me', requireAuth(db), (req, res) => {
+    res.json(
+      getAuthStatusSnapshot(config, {
+        authenticated: req.auth.authenticated,
+        user: req.auth.user,
+        session: req.auth.session,
+        activeWorkspaceId: req.auth.activeWorkspaceId,
+      }),
+    );
+  });
+
+  router.get('/auth/oidc/login', (_req, res) => {
+    const requestContract = buildOidcAuthorizationRequest(config);
+    if (!requestContract) {
+      res.status(503).json({
+        error:
+          'OIDC identity provider is not configured. Supply OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, and OIDC_REDIRECT_URI.',
+        code: 'OIDC_NOT_CONFIGURED',
+      });
+      return;
+    }
+    res.json({
+      authorizationEndpoint: requestContract.authorizationEndpoint,
+      state: requestContract.state,
+      codeChallengeMethod: 'S256',
+      note: 'Authorization Code + PKCE request prepared. Live callback exchange requires a verified IdP deployment.',
+    });
+  });
+
+  router.post('/auth/dev-session', (req, res) => {
+    if (config.isProduction || !config.devAuthEnabled) {
+      res.status(403).json({
+        error:
+          'Development-only local sessions are disabled. Configure a real OIDC identity provider.',
+        code: 'DEV_AUTH_DISABLED',
+      });
+      return;
+    }
+    const parsed = DevSessionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    try {
+      const created = createDevLocalSession(db, config, parsed.data);
+      res.setHeader('Set-Cookie', buildSessionCookieHeader(created.rawToken, req, config));
+      res.status(201).json(
+        getAuthStatusSnapshot(config, {
+          authenticated: true,
+          user: created.user,
+          session: created.session,
+          activeWorkspaceId: created.session.activeWorkspaceId,
+        }),
+      );
+    } catch (error) {
+      if (error instanceof AuthServiceError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to create local dev session.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  router.post('/auth/logout', (req, res) => {
+    if (req.auth.session) {
+      revokeSession(db, req.auth.session.id, getActorLabel(req));
+    }
+    res.setHeader('Set-Cookie', buildClearSessionCookieHeader(req, config));
+    res.json({ loggedOut: true });
+  });
+
+  router.get(
+    '/auth/users',
+    requirePermission(db, config, 'users:admin', { alwaysRequireAuth: true }),
+    (_req, res) => {
+      res.json({ users: listUsers(db) });
+    },
+  );
+
+  router.patch(
+    '/auth/users/:id/role',
+    requirePermission(db, config, 'users:admin', { alwaysRequireAuth: true }),
+    (req, res) => {
+      const parsed = UpdateUserRoleSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+        return;
+      }
+      try {
+        const updated = updateUserRole(db, {
+          actorUser: req.auth.user!,
+          targetUserId: req.params.id,
+          nextRole: parsed.data.role,
+        });
+        res.json({ user: updated });
+      } catch (error) {
+        if (error instanceof AuthServiceError) {
+          res.status(error.status).json({ error: error.message, code: error.code });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to update user role.', code: 'INTERNAL_ERROR' });
+      }
+    },
+  );
 
   router.get('/engines', async (_req, res) => {
     const gatewayHealth = await gateway.checkHealth();
@@ -108,35 +312,25 @@ export function createApiRouter(
     });
   });
 
-  router.get('/targets', (_req, res) => {
-    const rows = db
-      .prepare('SELECT * FROM targets ORDER BY created_at DESC')
-      .all() as Array<Record<string, unknown>>;
+  router.get('/targets', requirePermission(db, config, 'targets:read'), (req, res) => {
+    const allowedWs = getAuthorizedWorkspaceIds(req, config, 'targets:read');
+    let rows: Array<Record<string, unknown>>;
+    if (Array.isArray(allowedWs)) {
+      if (allowedWs.length === 0) {
+        res.json({ targets: [] });
+        return;
+      }
+      const placeholders = allowedWs.map(() => '?').join(', ');
+      rows = db
+        .prepare(`SELECT * FROM targets WHERE workspace_id IN (${placeholders}) ORDER BY created_at DESC`)
+        .all(...allowedWs) as Array<Record<string, unknown>>;
+    } else {
+      rows = db
+        .prepare('SELECT * FROM targets ORDER BY created_at DESC')
+        .all() as Array<Record<string, unknown>>;
+    }
 
-    const targets = rows.map((row) => {
-      const kind = String(row.target_kind);
-      const isLocalDemo = kind === 'local_demo';
-      const executionPermitted = isLocalDemo || (config.authConfigured && config.externalAssessmentsPermitted);
-      return {
-        id: String(row.id),
-        workspaceId: String(row.workspace_id),
-        name: String(row.name),
-        targetKind: kind,
-        endpointReference: String(row.endpoint_reference),
-        modelFamily: String(row.model_family),
-        description: String(row.description),
-        authorizationState: String(row.authorization_state),
-        authorizationNotes: String(row.authorization_notes),
-        executionPermitted,
-        executionBlockedReason: executionPermitted
-          ? null
-          : 'Blocked until verified user authentication and permission checks are configured. Recorded authorization metadata alone does not permit external execution.',
-        createdAt: String(row.created_at),
-        updatedAt: String(row.updated_at),
-      };
-    });
-
-    res.json({ targets });
+    res.json({ targets: rows.map(mapTargetRow) });
   });
 
   function mapTargetRow(row: Record<string, unknown>) {
@@ -162,12 +356,16 @@ export function createApiRouter(
     };
   }
 
-  router.get('/workspaces', (_req, res) => {
+  router.get('/workspaces', requirePermission(db, config, 'targets:read'), (req, res) => {
     const rows = db
       .prepare('SELECT * FROM workspaces ORDER BY created_at ASC')
       .all() as Array<Record<string, unknown>>;
+    const filtered =
+      req.auth.authenticated && req.auth.user && req.auth.user.globalRole !== 'platform_admin'
+        ? rows.filter((row) => req.auth.user!.workspaceIds.includes(String(row.id)))
+        : rows;
     res.json({
-      workspaces: rows.map((row) => ({
+      workspaces: filtered.map((row) => ({
         id: String(row.id),
         slug: String(row.slug),
         name: String(row.name),
@@ -177,6 +375,86 @@ export function createApiRouter(
       })),
     });
   });
+
+  router.post(
+    '/workspaces',
+    requirePermission(db, config, 'workspaces:admin', { alwaysRequireAuth: true }),
+    (req, res) => {
+      const parsed = CreateWorkspaceSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+        return;
+      }
+      const dup = db
+        .prepare('SELECT id FROM workspaces WHERE slug = ?')
+        .get(parsed.data.slug) as { id: string } | undefined;
+      if (dup) {
+        res.status(409).json({
+          error: `Workspace slug "${parsed.data.slug}" already exists.`,
+          code: 'DUPLICATE_WORKSPACE',
+        });
+        return;
+      }
+      const id = `ws-${randomUUID().slice(0, 8)}`;
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO workspaces (id, slug, name, default_operating_mode, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(id, parsed.data.slug, parsed.data.name, parsed.data.defaultOperatingMode, now, now);
+      appendServerAuditLog(db, {
+        workspaceId: id,
+        actor: getActorLabel(req),
+        action: 'workspace_created',
+        resourceType: 'workspace',
+        resourceId: id,
+        details: `Created workspace "${parsed.data.name}" (${parsed.data.slug}).`,
+      });
+      res.status(201).json({
+        workspace: {
+          id,
+          slug: parsed.data.slug,
+          name: parsed.data.name,
+          defaultOperatingMode: parsed.data.defaultOperatingMode,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+    },
+  );
+
+  router.patch(
+    '/workspaces/:id/members/:userId',
+    requirePermission(db, config, 'users:admin', { alwaysRequireAuth: true }),
+    (req, res) => {
+      const parsed = UpdateUserRoleSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+        return;
+      }
+      const ws = db
+        .prepare('SELECT id FROM workspaces WHERE id = ?')
+        .get(req.params.id) as { id: string } | undefined;
+      if (!ws) {
+        res.status(404).json({ error: 'Workspace not found.', code: 'WORKSPACE_NOT_FOUND' });
+        return;
+      }
+      try {
+        const updated = setWorkspaceMembershipRole(db, {
+          actorUser: req.auth.user!,
+          workspaceId: ws.id,
+          targetUserId: req.params.userId,
+          role: parsed.data.role,
+        });
+        res.json({ user: updated });
+      } catch (error) {
+        if (error instanceof AuthServiceError) {
+          res.status(error.status).json({ error: error.message, code: error.code });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to update workspace membership.', code: 'INTERNAL_ERROR' });
+      }
+    },
+  );
 
   function mapSuiteRow(row: Record<string, unknown>) {
     return {
@@ -193,19 +471,44 @@ export function createApiRouter(
     };
   }
 
-  router.get('/suites', (_req, res) => {
-    const rows = db
-      .prepare('SELECT * FROM assessment_suites ORDER BY is_demo_template ASC, updated_at DESC')
-      .all() as Array<Record<string, unknown>>;
+  router.get('/suites', requirePermission(db, config, 'assessments:read'), (req, res) => {
+    const allowedWs = getAuthorizedWorkspaceIds(req, config, 'assessments:read');
+    let rows: Array<Record<string, unknown>>;
+    if (Array.isArray(allowedWs)) {
+      if (allowedWs.length === 0) {
+        res.json({ suites: [] });
+        return;
+      }
+      const placeholders = allowedWs.map(() => '?').join(', ');
+      rows = db
+        .prepare(
+          `SELECT * FROM assessment_suites WHERE workspace_id IN (${placeholders}) ORDER BY is_demo_template ASC, updated_at DESC`,
+        )
+        .all(...allowedWs) as Array<Record<string, unknown>>;
+    } else {
+      rows = db
+        .prepare('SELECT * FROM assessment_suites ORDER BY is_demo_template ASC, updated_at DESC')
+        .all() as Array<Record<string, unknown>>;
+    }
     res.json({ suites: rows.map(mapSuiteRow) });
   });
 
-  router.post('/suites', (req, res) => {
+  router.post('/suites', requirePermission(db, config, 'assessments:create'), (req, res) => {
     const parsed = CreateSuiteSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
       return;
     }
+    const workspaceId = resolveCreationWorkspaceId(
+      db,
+      config,
+      req,
+      res,
+      'assessments:create',
+      parsed.data.workspaceId,
+    );
+    if (!workspaceId) return;
+
     const { name, moduleId, description, defaultEngines, categories } = parsed.data;
     const uniqueEngines = Array.from(new Set(defaultEngines));
     const uniqueCategories = Array.from(new Set(categories));
@@ -219,7 +522,7 @@ export function createApiRouter(
        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
     ).run(
       id,
-      'ws-default',
+      workspaceId,
       name,
       moduleId,
       description,
@@ -230,7 +533,8 @@ export function createApiRouter(
     );
 
     appendServerAuditLog(db, {
-      actor: 'local-session',
+      workspaceId,
+      actor: getActorLabel(req),
       action: 'assessment_suite_created',
       resourceType: 'assessment_suite',
       resourceId: id,
@@ -243,12 +547,17 @@ export function createApiRouter(
     res.status(201).json({ suite: mapSuiteRow(created) });
   });
 
-  router.delete('/suites/:id', (req, res) => {
+  router.delete('/suites/:id', requirePermission(db, config, 'assessments:create'), (req, res) => {
     const existing = db
-      .prepare('SELECT id, name, is_demo_template FROM assessment_suites WHERE id = ?')
-      .get(req.params.id) as { id: string; name: string; is_demo_template: number } | undefined;
+      .prepare('SELECT id, workspace_id, name, is_demo_template FROM assessment_suites WHERE id = ?')
+      .get(req.params.id) as
+      | { id: string; workspace_id: string; name: string; is_demo_template: number }
+      | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Assessment suite not found.', code: 'SUITE_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspace_id, 'assessments:create')) {
       return;
     }
     if (existing.is_demo_template === 1) {
@@ -260,7 +569,8 @@ export function createApiRouter(
     }
     db.prepare('DELETE FROM assessment_suites WHERE id = ?').run(existing.id);
     appendServerAuditLog(db, {
-      actor: 'local-session',
+      workspaceId: existing.workspace_id,
+      actor: getActorLabel(req),
       action: 'assessment_suite_deleted',
       resourceType: 'assessment_suite',
       resourceId: existing.id,
@@ -269,7 +579,7 @@ export function createApiRouter(
     res.json({ deleted: true, id: existing.id });
   });
 
-  router.get('/targets/:id', (req, res) => {
+  router.get('/targets/:id', requirePermission(db, config, 'targets:read'), (req, res) => {
     const row = db
       .prepare('SELECT * FROM targets WHERE id = ?')
       .get(req.params.id) as Record<string, unknown> | undefined;
@@ -277,15 +587,21 @@ export function createApiRouter(
       res.status(404).json({ error: 'Target not found.', code: 'TARGET_NOT_FOUND' });
       return;
     }
+    if (!assertWorkspaceAccess(db, config, req, res, String(row.workspace_id), 'targets:read')) {
+      return;
+    }
     res.json({ target: mapTargetRow(row) });
   });
 
-  router.delete('/targets/:id', (req, res) => {
+  router.delete('/targets/:id', requirePermission(db, config, 'targets:manage'), (req, res) => {
     const existing = db
-      .prepare('SELECT id, name FROM targets WHERE id = ?')
-      .get(req.params.id) as { id: string; name: string } | undefined;
+      .prepare('SELECT id, workspace_id, name FROM targets WHERE id = ?')
+      .get(req.params.id) as { id: string; workspace_id: string; name: string } | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Target not found.', code: 'TARGET_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspace_id, 'targets:manage')) {
       return;
     }
     if (existing.id === 'tgt-local-demo') {
@@ -307,7 +623,8 @@ export function createApiRouter(
     }
     db.prepare('DELETE FROM targets WHERE id = ?').run(existing.id);
     appendServerAuditLog(db, {
-      actor: 'local-session',
+      workspaceId: existing.workspace_id,
+      actor: getActorLabel(req),
       action: 'target_deleted',
       resourceType: 'target',
       resourceId: existing.id,
@@ -316,12 +633,21 @@ export function createApiRouter(
     res.json({ deleted: true, id: existing.id });
   });
 
-  router.post('/targets', async (req, res) => {
+  router.post('/targets', requirePermission(db, config, 'targets:manage'), async (req, res) => {
     const parsed = CreateTargetSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
       return;
     }
+    const workspaceId = resolveCreationWorkspaceId(
+      db,
+      config,
+      req,
+      res,
+      'targets:manage',
+      parsed.data.workspaceId,
+    );
+    if (!workspaceId) return;
 
     const { name, targetKind, endpointReference, modelFamily, description, authorizationNotes } =
       parsed.data;
@@ -332,7 +658,8 @@ export function createApiRouter(
       });
       if (!urlCheck.safe) {
         appendServerAuditLog(db, {
-          actor: 'local-session:unauthenticated',
+          workspaceId,
+          actor: getActorLabel(req),
           action: 'target_registration_ssrf_blocked',
           resourceType: 'target',
           resourceId: 'rejected',
@@ -358,7 +685,7 @@ export function createApiRouter(
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
-      'ws-default',
+      workspaceId,
       name,
       targetKind,
       endpointReference,
@@ -378,7 +705,7 @@ export function createApiRouter(
       ).run(
         `auth-${randomUUID().slice(0, 8)}`,
         id,
-        'unverified-local-entry',
+        getActorLabel(req),
         authorizationNotes || 'Recorded authorization metadata — identity NOT verified.',
         now,
         now,
@@ -386,7 +713,8 @@ export function createApiRouter(
     }
 
     appendServerAuditLog(db, {
-      actor: 'local-session:unauthenticated',
+      workspaceId,
+      actor: getActorLabel(req),
       action: 'target_registered',
       resourceType: 'target',
       resourceId: id,
@@ -397,7 +725,7 @@ export function createApiRouter(
     res.status(201).json({
       target: {
         id,
-        workspaceId: 'ws-default',
+        workspaceId,
         name,
         targetKind,
         endpointReference,
@@ -415,32 +743,80 @@ export function createApiRouter(
     });
   });
 
-  router.get('/jobs', (_req, res) => {
-    const idRows = db
-      .prepare('SELECT id FROM assessment_jobs ORDER BY created_at DESC LIMIT 50')
-      .all() as Array<{ id: string }>;
+  router.get('/jobs', requirePermission(db, config, 'assessments:read'), (req, res) => {
+    const allowedWs = getAuthorizedWorkspaceIds(req, config, 'assessments:read');
+    let idRows: Array<{ id: string }>;
+    if (Array.isArray(allowedWs)) {
+      if (allowedWs.length === 0) {
+        res.json({ jobs: [] });
+        return;
+      }
+      const placeholders = allowedWs.map(() => '?').join(', ');
+      idRows = db
+        .prepare(
+          `SELECT id FROM assessment_jobs WHERE workspace_id IN (${placeholders}) ORDER BY created_at DESC LIMIT 50`,
+        )
+        .all(...allowedWs) as Array<{ id: string }>;
+    } else {
+      idRows = db
+        .prepare('SELECT id FROM assessment_jobs ORDER BY created_at DESC LIMIT 50')
+        .all() as Array<{ id: string }>;
+    }
     const jobs = idRows.map((row) => getJobById(db, row.id)).filter(Boolean);
     res.json({ jobs });
   });
 
-  router.get('/jobs/:id', (req, res) => {
+  router.get('/jobs/:id', requirePermission(db, config, 'assessments:read'), (req, res) => {
     const job = getJobById(db, req.params.id);
     if (!job) {
       res.status(404).json({ error: 'Job not found.', code: 'JOB_NOT_FOUND' });
       return;
     }
+    if (!assertWorkspaceAccess(db, config, req, res, job.workspaceId, 'assessments:read')) {
+      return;
+    }
     res.json({ job });
   });
 
-  router.post('/jobs', (req, res) => {
+  router.post('/jobs', requirePermission(db, config, 'assessments:create'), (req, res) => {
     const parsed = CreateJobSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
       return;
     }
 
+    const targetRow = db
+      .prepare('SELECT id, workspace_id FROM targets WHERE id = ?')
+      .get(parsed.data.targetId) as { id: string; workspace_id: string } | undefined;
+    if (!targetRow) {
+      res.status(404).json({ error: 'Referenced target not found.', code: 'TARGET_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, targetRow.workspace_id, 'assessments:create')) {
+      return;
+    }
+
+    if (parsed.data.suiteId) {
+      const suiteRow = db
+        .prepare('SELECT id, workspace_id FROM assessment_suites WHERE id = ?')
+        .get(parsed.data.suiteId) as { id: string; workspace_id: string } | undefined;
+      if (!suiteRow) {
+        res.status(404).json({ error: 'Referenced assessment suite not found.', code: 'SUITE_NOT_FOUND' });
+        return;
+      }
+      if (suiteRow.workspace_id !== targetRow.workspace_id) {
+        res.status(403).json({
+          error: 'Forbidden: suite and target must belong to the same workspace.',
+          code: 'WORKSPACE_FORBIDDEN',
+        });
+        return;
+      }
+    }
+
     try {
-      const job = submitAssessmentJob(db, config, gateway, parsed.data);
+      const job = submitAssessmentJob(db, config, gateway, parsed.data, {
+        actor: getActorLabel(req),
+      });
       res.status(202).json({ job });
     } catch (error) {
       if (error instanceof JobExecutionError) {
@@ -451,9 +827,17 @@ export function createApiRouter(
     }
   });
 
-  router.post('/jobs/:id/cancel', async (req, res) => {
+  router.post('/jobs/:id/cancel', requirePermission(db, config, 'assessments:cancel'), async (req, res) => {
+    const existing = getJobById(db, req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Job not found.', code: 'JOB_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'assessments:cancel')) {
+      return;
+    }
     try {
-      const job = await cancelAssessmentJob(db, req.params.id, gateway);
+      const job = await cancelAssessmentJob(db, req.params.id, gateway, getActorLabel(req));
       res.json({ job });
     } catch (error) {
       if (error instanceof JobExecutionError) {
@@ -464,7 +848,7 @@ export function createApiRouter(
     }
   });
 
-  router.get('/findings', (req, res) => {
+  router.get('/findings', requirePermission(db, config, 'findings:read'), (req, res) => {
     const queryStr = (key: string) =>
       typeof req.query[key] === 'string' && req.query[key].trim() ? req.query[key].trim() : undefined;
     const findings = listFindings(db, {
@@ -474,11 +858,12 @@ export function createApiRouter(
       category: queryStr('category'),
       engineId: queryStr('engineId'),
       jobId: queryStr('jobId'),
+      workspaceIds: getAuthorizedWorkspaceIds(req, config, 'findings:read'),
     });
     res.json({ findings });
   });
 
-  router.get('/findings/:id', (req, res) => {
+  router.get('/findings/:id', requirePermission(db, config, 'findings:read'), (req, res) => {
     const finding = getFindingById(db, req.params.id, {
       includeNotes: true,
       includeRemediations: true,
@@ -487,10 +872,13 @@ export function createApiRouter(
       res.status(404).json({ error: 'Finding not found.', code: 'FINDING_NOT_FOUND' });
       return;
     }
+    if (!assertWorkspaceAccess(db, config, req, res, finding.workspaceId, 'findings:read')) {
+      return;
+    }
     res.json({ finding });
   });
 
-  router.patch('/findings/:id', (req, res) => {
+  router.patch('/findings/:id', requirePermission(db, config, 'findings:triage'), (req, res) => {
     const parsed = UpdateFindingStatusSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
@@ -499,6 +887,9 @@ export function createApiRouter(
     const existing = getFindingById(db, req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Finding not found.', code: 'FINDING_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'findings:triage')) {
       return;
     }
     const transition = checkFindingStatusTransition(existing.status, parsed.data.status, {
@@ -512,13 +903,15 @@ export function createApiRouter(
       return;
     }
     const now = new Date().toISOString();
+    const actor = getActorLabel(req);
     db.prepare('UPDATE findings SET status = ?, updated_at = ? WHERE id = ?').run(
       parsed.data.status,
       now,
       existing.id,
     );
     appendServerAuditLog(db, {
-      actor: 'local-session',
+      workspaceId: existing.workspaceId ?? null,
+      actor,
       action: 'finding_status_updated',
       resourceType: 'finding',
       resourceId: existing.id,
@@ -527,12 +920,11 @@ export function createApiRouter(
       }`,
     });
     if (parsed.data.note) {
-      appendServerAuditLog(db, {
-        actor: 'local-session',
-        action: 'finding_investigation_note',
-        resourceType: 'finding',
-        resourceId: existing.id,
-        details: parsed.data.note,
+      appendFindingInvestigationNote(db, {
+        findingId: existing.id,
+        author: actor,
+        note: parsed.data.note,
+        workspaceId: existing.workspaceId ?? null,
       });
     }
     const updated = getFindingById(db, existing.id, {
@@ -542,7 +934,7 @@ export function createApiRouter(
     res.json({ finding: updated });
   });
 
-  router.post('/findings/:id/notes', (req, res) => {
+  router.post('/findings/:id/notes', requirePermission(db, config, 'findings:triage'), (req, res) => {
     const parsed = CreateFindingNoteSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
@@ -553,24 +945,26 @@ export function createApiRouter(
       res.status(404).json({ error: 'Finding not found.', code: 'FINDING_NOT_FOUND' });
       return;
     }
-    appendServerAuditLog(db, {
-      actor: parsed.data.author,
-      action: 'finding_investigation_note',
-      resourceType: 'finding',
-      resourceId: existing.id,
-      details: parsed.data.note,
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'findings:triage')) {
+      return;
+    }
+    const createdNote = appendFindingInvestigationNote(db, {
+      findingId: existing.id,
+      author: req.auth.authenticated ? getActorLabel(req) : parsed.data.author,
+      note: parsed.data.note,
+      workspaceId: existing.workspaceId ?? null,
     });
     const updated = getFindingById(db, existing.id, {
       includeNotes: true,
       includeRemediations: true,
     });
     res.status(201).json({
-      note: updated?.investigationNotes?.[0] ?? null,
+      note: createdNote,
       finding: updated,
     });
   });
 
-  router.get('/remediations', (req, res) => {
+  router.get('/remediations', requirePermission(db, config, 'remediations:read'), (req, res) => {
     const queryStr = (key: string) =>
       typeof req.query[key] === 'string' && req.query[key].trim() ? req.query[key].trim() : undefined;
     const remediations = listRemediations(db, {
@@ -579,20 +973,24 @@ export function createApiRouter(
       findingId: queryStr('findingId'),
       owner: queryStr('owner'),
       q: queryStr('q'),
+      workspaceIds: getAuthorizedWorkspaceIds(req, config, 'remediations:read'),
     });
     res.json({ remediations });
   });
 
-  router.get('/remediations/:id', (req, res) => {
+  router.get('/remediations/:id', requirePermission(db, config, 'remediations:read'), (req, res) => {
     const remediation = getRemediationById(db, req.params.id, { includeDetails: true });
     if (!remediation) {
       res.status(404).json({ error: 'Remediation item not found.', code: 'REMEDIATION_NOT_FOUND' });
       return;
     }
+    if (!assertWorkspaceAccess(db, config, req, res, remediation.workspaceId, 'remediations:read')) {
+      return;
+    }
     res.json({ remediation });
   });
 
-  router.post('/remediations', (req, res) => {
+  router.post('/remediations', requirePermission(db, config, 'remediations:manage'), (req, res) => {
     const parsed = CreateRemediationSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
@@ -603,8 +1001,12 @@ export function createApiRouter(
       res.status(404).json({ error: 'Referenced finding not found.', code: 'FINDING_NOT_FOUND' });
       return;
     }
+    if (!assertWorkspaceAccess(db, config, req, res, finding.workspaceId, 'remediations:manage')) {
+      return;
+    }
     const id = `REM-${randomUUID().slice(0, 6).toUpperCase()}`;
     const now = new Date().toISOString();
+    const actor = getActorLabel(req);
     db.prepare(
       `INSERT INTO remediation_items (
          id, finding_id, owner, priority, status, due_date, mitigation_notes, created_at, updated_at
@@ -621,7 +1023,8 @@ export function createApiRouter(
     );
 
     appendServerAuditLog(db, {
-      actor: 'local-session',
+      workspaceId: finding.workspaceId ?? null,
+      actor,
       action: 'remediation_created',
       resourceType: 'remediation_item',
       resourceId: id,
@@ -638,7 +1041,8 @@ export function createApiRouter(
         finding.id,
       );
       appendServerAuditLog(db, {
-        actor: 'local-session',
+        workspaceId: finding.workspaceId ?? null,
+        actor,
         action: 'finding_status_updated',
         resourceType: 'finding',
         resourceId: finding.id,
@@ -650,7 +1054,7 @@ export function createApiRouter(
     res.status(201).json({ remediation: created });
   });
 
-  router.patch('/remediations/:id', (req, res) => {
+  router.patch('/remediations/:id', requirePermission(db, config, 'remediations:manage'), (req, res) => {
     const parsed = UpdateRemediationSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
@@ -659,6 +1063,9 @@ export function createApiRouter(
     const existing = getRemediationById(db, req.params.id);
     if (!existing) {
       res.status(404).json({ error: 'Remediation item not found.', code: 'REMEDIATION_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'remediations:manage')) {
       return;
     }
 
@@ -684,6 +1091,7 @@ export function createApiRouter(
         ? parsed.data.mitigationNotes
         : existing.mitigationNotes;
     const now = new Date().toISOString();
+    const actor = getActorLabel(req);
 
     db.prepare(
       `UPDATE remediation_items
@@ -699,7 +1107,8 @@ export function createApiRouter(
 
     if (nextStatus !== existing.status) {
       appendServerAuditLog(db, {
-        actor: 'local-session',
+        workspaceId: existing.workspaceId ?? null,
+        actor,
         action: 'remediation_status_updated',
         resourceType: 'remediation_item',
         resourceId: existing.id,
@@ -709,7 +1118,8 @@ export function createApiRouter(
       });
     } else if (changedFields.length > 0) {
       appendServerAuditLog(db, {
-        actor: 'local-session',
+        workspaceId: existing.workspaceId ?? null,
+        actor,
         action: 'remediation_updated',
         resourceType: 'remediation_item',
         resourceId: existing.id,
@@ -721,10 +1131,13 @@ export function createApiRouter(
     res.json({ remediation: updated });
   });
 
-  router.post('/remediations/:id/retest', (req, res) => {
+  router.post('/remediations/:id/retest', requirePermission(db, config, 'remediations:manage'), (req, res) => {
     const existing = getRemediationById(db, req.params.id, { includeDetails: true });
     if (!existing || !existing.finding) {
       res.status(404).json({ error: 'Remediation item not found.', code: 'REMEDIATION_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'remediations:manage')) {
       return;
     }
     if (existing.status !== 'awaiting_retest') {
@@ -735,26 +1148,36 @@ export function createApiRouter(
       return;
     }
 
+    const actor = getActorLabel(req);
     try {
-      const job = submitAssessmentJob(db, config, gateway, {
-        targetId: existing.finding.targetId,
-        mode: 'individual',
-        selectedEngines: [existing.finding.engineId],
-        categories: [existing.finding.category],
-        moduleId: `remediation-retest:${existing.id}`,
-      });
+      const job = submitAssessmentJob(
+        db,
+        config,
+        gateway,
+        {
+          targetId: existing.finding.targetId,
+          mode: 'individual',
+          selectedEngines: [existing.finding.engineId],
+          categories: [existing.finding.category],
+          moduleId: `remediation-retest:${existing.id}`,
+        },
+        { actor },
+      );
       recordRemediationRetestAudit(
         db,
         existing.id,
         job.id,
         `Requested retest check for finding ${existing.finding.id} on engine ${existing.finding.engineId} (local orchestration only; cannot verify external fix).`,
+        actor,
+        existing.workspaceId ?? null,
       );
       const updated = getRemediationById(db, existing.id, { includeDetails: true });
       res.status(202).json({ job, remediation: updated });
     } catch (error) {
       if (error instanceof JobExecutionError) {
         appendServerAuditLog(db, {
-          actor: 'local-session',
+          workspaceId: existing.workspaceId ?? null,
+          actor,
           action: 'remediation_retest_blocked',
           resourceType: 'remediation_item',
           resourceId: existing.id,
@@ -767,7 +1190,7 @@ export function createApiRouter(
     }
   });
 
-  router.post('/remediations/:id/reopen', (req, res) => {
+  router.post('/remediations/:id/reopen', requirePermission(db, config, 'remediations:manage'), (req, res) => {
     const parsed = ReopenRemediationSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
@@ -778,6 +1201,9 @@ export function createApiRouter(
       res.status(404).json({ error: 'Remediation item not found.', code: 'REMEDIATION_NOT_FOUND' });
       return;
     }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'remediations:manage')) {
+      return;
+    }
     if (existing.status !== 'awaiting_retest' && existing.status !== 'verified_closed') {
       res.status(409).json({
         error: `Only "Awaiting Retest" or "Verified Closed" remediations can be reopened (currently "${existing.status}").`,
@@ -786,13 +1212,15 @@ export function createApiRouter(
       return;
     }
     const now = new Date().toISOString();
+    const actor = getActorLabel(req);
     db.prepare('UPDATE remediation_items SET status = ?, updated_at = ? WHERE id = ?').run(
       'in_progress',
       now,
       existing.id,
     );
     appendServerAuditLog(db, {
-      actor: 'local-session',
+      workspaceId: existing.workspaceId ?? null,
+      actor,
       action: 'remediation_reopened',
       resourceType: 'remediation_item',
       resourceId: existing.id,
@@ -807,7 +1235,8 @@ export function createApiRouter(
         finding.id,
       );
       appendServerAuditLog(db, {
-        actor: 'local-session',
+        workspaceId: finding.workspaceId ?? existing.workspaceId ?? null,
+        actor,
         action: 'finding_status_updated',
         resourceType: 'finding',
         resourceId: finding.id,
@@ -819,124 +1248,1301 @@ export function createApiRouter(
     res.json({ remediation: updated });
   });
 
-  router.get('/intelligence/summary', (_req, res) => {
-    const findings = listFindings(db);
-    const remediations = listRemediations(db);
+  router.get('/intelligence/summary', requirePermission(db, config, 'reports:read'), (req, res) => {
+    const workspaceIds = getAuthorizedWorkspaceIds(req, config, 'reports:read');
+    const findings = listFindings(db, { workspaceIds });
+    const remediations = listRemediations(db, { workspaceIds });
     res.json({ summary: summarizePersistedIntelligence(findings, remediations) });
   });
 
-  router.get('/sentinel/cases', (_req, res) => {
-    const rows = db
-      .prepare('SELECT * FROM sentinel_cases ORDER BY updated_at DESC')
-      .all() as Array<Record<string, unknown>>;
-    res.json({
-      cases: rows.map((row) => ({
-        id: String(row.id),
-        title: String(row.title),
-        severity: String(row.severity),
-        status: String(row.status),
-        assignee: String(row.assignee),
-        sourceEngine: String(row.source_engine),
-        summary: String(row.summary),
-        linkedFindingId: row.linked_finding_id ? String(row.linked_finding_id) : null,
-        provenance: String(row.provenance),
-        timeline: JSON.parse(String(row.timeline_json)),
-        updatedAt: String(row.updated_at),
-      })),
-    });
+  // ---------- Phase 2C Cross-Module Operations Summary ----------
+
+  router.get('/intelligence/operations-summary', requirePermission(db, config, 'reports:read'), (req, res) => {
+    const workspaceIds = getAuthorizedWorkspaceIds(req, config, 'reports:read');
+    res.json({ summary: getPhase2COperationsSummary(db, { workspaceIds }) });
   });
 
-  router.get('/research/experiments', (_req, res) => {
-    const rows = db
-      .prepare('SELECT * FROM research_experiments ORDER BY updated_at DESC')
-      .all() as Array<Record<string, unknown>>;
-    res.json({
-      experiments: rows.map((row) => ({
-        id: String(row.id),
-        title: String(row.title),
-        hypothesis: String(row.hypothesis),
-        targetCategory: String(row.target_category),
-        enginesPlanned: JSON.parse(String(row.engines_planned_json)),
-        status: String(row.status),
-        datasetRef: String(row.dataset_ref),
-        provenance: String(row.provenance),
-        updatedAt: String(row.updated_at),
-      })),
+  // ---------- Sentinel Investigation Centre ----------
+
+  const queryStrParam = (value: unknown) =>
+    typeof value === 'string' && value.trim() ? value.trim() : undefined;
+
+  router.get('/sentinel/cases', requirePermission(db, config, 'sentinel:read'), (req, res) => {
+    const cases = listSentinelCases(db, {
+      q: queryStrParam(req.query.q),
+      status: queryStrParam(req.query.status),
+      severity: queryStrParam(req.query.severity),
+      sourceEngine: queryStrParam(req.query.sourceEngine),
+      workspaceIds: getAuthorizedWorkspaceIds(req, config, 'sentinel:read'),
     });
+    res.json({ cases });
   });
 
-  router.post('/research/experiments', (req, res) => {
+  router.get('/sentinel/cases/:id', requirePermission(db, config, 'sentinel:read'), (req, res) => {
+    const record = getSentinelCaseById(db, req.params.id);
+    if (!record) {
+      res.status(404).json({ error: 'Sentinel case not found.', code: 'SENTINEL_CASE_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, record.workspaceId, 'sentinel:read')) {
+      return;
+    }
+    res.json({ case: record });
+  });
+
+  router.post('/sentinel/cases', requirePermission(db, config, 'sentinel:manage'), (req, res) => {
+    const parsed = CreateSentinelCaseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const workspaceId = resolveCreationWorkspaceId(
+      db,
+      config,
+      req,
+      res,
+      'sentinel:manage',
+      parsed.data.workspaceId,
+    );
+    if (!workspaceId) return;
+
+    if (parsed.data.linkedFindingId) {
+      const finding = getFindingById(db, parsed.data.linkedFindingId);
+      if (!finding) {
+        res.status(404).json({
+          error: 'Referenced finding not found.',
+          code: 'FINDING_NOT_FOUND',
+        });
+        return;
+      }
+      if (!finding.workspaceId || !finding.workspaceId.trim() || finding.workspaceId !== workspaceId) {
+        res.status(403).json({
+          error: 'Forbidden: linked finding must belong to the same valid workspace.',
+          code: 'WORKSPACE_FORBIDDEN',
+        });
+        return;
+      }
+    }
+
+    const id = `SEN-${randomUUID().slice(0, 6).toUpperCase()}`;
+    const now = new Date().toISOString();
+    const actor = getActorLabel(req);
+    const initialTimeline = [
+      {
+        timestamp: now,
+        actor,
+        event: `Case opened (${parsed.data.severity}) assigned to ${parsed.data.assignee}. Independent SOC workflow.`,
+      },
+    ];
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(
+        `INSERT INTO sentinel_cases (
+           id, workspace_id, title, severity, status, assignee, source_engine,
+           summary, linked_finding_id, provenance, timeline_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, 'backend_persisted', ?, ?, ?)`,
+      ).run(
+        id,
+        workspaceId,
+        parsed.data.title,
+        parsed.data.severity,
+        parsed.data.assignee,
+        parsed.data.sourceEngine,
+        parsed.data.summary,
+        parsed.data.linkedFindingId ?? null,
+        JSON.stringify(initialTimeline),
+        now,
+        now,
+      );
+
+      appendServerAuditLog(db, {
+        workspaceId,
+        actor,
+        action: 'sentinel_case_created',
+        resourceType: 'sentinel_case',
+        resourceId: id,
+        details: `Created Sentinel case "${parsed.data.title}" (severity=${parsed.data.severity}, sourceEngine=${parsed.data.sourceEngine}).`,
+      });
+
+      if (parsed.data.linkedFindingId) {
+        linkSentinelCaseFinding(db, {
+          caseId: id,
+          findingId: parsed.data.linkedFindingId,
+          linkedBy: actor,
+        });
+        appendServerAuditLog(db, {
+          workspaceId,
+          actor,
+          action: 'sentinel_finding_linked',
+          resourceType: 'sentinel_case',
+          resourceId: id,
+          details: `findingId=${parsed.data.linkedFindingId} linked at case creation.`,
+        });
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+
+    res.status(201).json({ case: getSentinelCaseById(db, id) });
+  });
+
+  router.patch('/sentinel/cases/:id', requirePermission(db, config, 'sentinel:manage'), (req, res) => {
+    const parsed = UpdateSentinelCaseSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const existing = getSentinelCaseById(db, req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Sentinel case not found.', code: 'SENTINEL_CASE_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'sentinel:manage')) {
+      return;
+    }
+
+    if (parsed.data.status && parsed.data.status !== existing.status) {
+      const transition = checkSentinelStatusTransition(existing.status, parsed.data.status);
+      if (!transition.allowed) {
+        res.status(409).json({
+          error: transition.reason ?? 'Invalid Sentinel status transition.',
+          code: transition.code ?? 'INVALID_STATUS_TRANSITION',
+        });
+        return;
+      }
+    }
+
+    if (parsed.data.linkedFindingId) {
+      const finding = getFindingById(db, parsed.data.linkedFindingId);
+      if (!finding) {
+        res.status(404).json({ error: 'Referenced finding not found.', code: 'FINDING_NOT_FOUND' });
+        return;
+      }
+      if (!finding.workspaceId || !finding.workspaceId.trim() || finding.workspaceId !== existing.workspaceId) {
+        res.status(403).json({
+          error: 'Forbidden: linked finding must belong to the same valid workspace.',
+          code: 'WORKSPACE_FORBIDDEN',
+        });
+        return;
+      }
+    }
+
+    const nextTitle = parsed.data.title ?? existing.title;
+    const nextSeverity = parsed.data.severity ?? existing.severity;
+    const nextStatus = parsed.data.status ?? existing.status;
+    const nextAssignee = parsed.data.assignee ?? existing.assignee;
+    const nextSummary = parsed.data.summary ?? existing.summary;
+    const nextLinkedFindingId =
+      parsed.data.linkedFindingId !== undefined
+        ? parsed.data.linkedFindingId
+        : existing.linkedFindingId;
+
+    const now = new Date().toISOString();
+    const actor = getActorLabel(req);
+    const timeline = [...existing.timeline];
+    const changes: string[] = [];
+    if (nextStatus !== existing.status) changes.push(`status ${existing.status} → ${nextStatus}`);
+    if (nextSeverity !== existing.severity)
+      changes.push(`severity ${existing.severity} → ${nextSeverity}`);
+    if (nextAssignee !== existing.assignee)
+      changes.push(`assignee ${existing.assignee} → ${nextAssignee}`);
+    if (nextTitle !== existing.title) changes.push('title updated');
+    if (nextSummary !== existing.summary) changes.push('summary updated');
+    if (nextLinkedFindingId !== existing.linkedFindingId) {
+      changes.push(
+        nextLinkedFindingId
+          ? `primary finding linked (${nextLinkedFindingId})`
+          : 'primary finding cleared',
+      );
+    }
+
+    if (changes.length > 0) {
+      timeline.push({
+        timestamp: now,
+        actor,
+        event: `Case updated: ${changes.join(', ')}.`,
+      });
+    }
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(
+        `UPDATE sentinel_cases
+         SET title = ?, severity = ?, status = ?, assignee = ?, summary = ?,
+             linked_finding_id = ?, timeline_json = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        nextTitle,
+        nextSeverity,
+        nextStatus,
+        nextAssignee,
+        nextSummary,
+        nextLinkedFindingId,
+        JSON.stringify(timeline),
+        now,
+        existing.id,
+      );
+
+      appendServerAuditLog(db, {
+        workspaceId: existing.workspaceId ?? null,
+        actor,
+        action: nextStatus !== existing.status ? 'sentinel_status_updated' : 'sentinel_case_updated',
+        resourceType: 'sentinel_case',
+        resourceId: existing.id,
+        details: changes.length > 0 ? `Updated case: ${changes.join(', ')}.` : 'No field changes.',
+      });
+
+      if (
+        parsed.data.linkedFindingId &&
+        parsed.data.linkedFindingId !== existing.linkedFindingId
+      ) {
+        linkSentinelCaseFinding(db, {
+          caseId: existing.id,
+          findingId: parsed.data.linkedFindingId,
+          linkedBy: actor,
+        });
+        appendServerAuditLog(db, {
+          workspaceId: existing.workspaceId ?? null,
+          actor,
+          action: 'sentinel_finding_linked',
+          resourceType: 'sentinel_case',
+          resourceId: existing.id,
+          details: `findingId=${parsed.data.linkedFindingId} set as primary linked finding.`,
+        });
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+
+    res.json({ case: getSentinelCaseById(db, existing.id) });
+  });
+
+  router.post('/sentinel/cases/:id/timeline', requirePermission(db, config, 'sentinel:manage'), (req, res) => {
+    const parsed = AppendSentinelTimelineSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const existing = getSentinelCaseById(db, req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Sentinel case not found.', code: 'SENTINEL_CASE_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'sentinel:manage')) {
+      return;
+    }
+    const updated = appendSentinelTimelineEntry(db, existing.id, {
+      actor: req.auth.authenticated ? getActorLabel(req) : parsed.data.actor,
+      event: parsed.data.event,
+      workspaceId: existing.workspaceId ?? null,
+    });
+    res.status(201).json({ case: updated });
+  });
+
+  router.post('/sentinel/cases/:id/findings', requirePermission(db, config, 'sentinel:manage'), (req, res) => {
+    const parsed = LinkSentinelFindingSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const existing = getSentinelCaseById(db, req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Sentinel case not found.', code: 'SENTINEL_CASE_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'sentinel:manage')) {
+      return;
+    }
+    const finding = getFindingById(db, parsed.data.findingId);
+    if (!finding) {
+      res.status(404).json({ error: 'Referenced finding not found.', code: 'FINDING_NOT_FOUND' });
+      return;
+    }
+    if (!finding.workspaceId || !finding.workspaceId.trim() || finding.workspaceId !== existing.workspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: linked finding must belong to the same valid workspace.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const actor = getActorLabel(req);
+    const timeline = [
+      ...existing.timeline,
+      {
+        timestamp: now,
+        actor,
+        event: `Linked persisted finding ${finding.id} (${finding.severity} · ${finding.title}).`,
+      },
+    ];
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(
+        `UPDATE sentinel_cases
+         SET linked_finding_id = COALESCE(linked_finding_id, ?), timeline_json = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(finding.id, JSON.stringify(timeline), now, existing.id);
+
+      linkSentinelCaseFinding(db, {
+        caseId: existing.id,
+        findingId: finding.id,
+        linkedBy: actor,
+      });
+
+      appendServerAuditLog(db, {
+        workspaceId: existing.workspaceId ?? null,
+        actor,
+        action: 'sentinel_finding_linked',
+        resourceType: 'sentinel_case',
+        resourceId: existing.id,
+        details: `findingId=${finding.id} linked manually (${finding.severity}).`,
+      });
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+
+    res.status(201).json({ case: getSentinelCaseById(db, existing.id) });
+  });
+
+  // ---------- Research Lab ----------
+
+  router.get('/research/experiments', requirePermission(db, config, 'research:read'), (req, res) => {
+    const experiments = listResearchExperiments(db, {
+      q: queryStrParam(req.query.q),
+      status: queryStrParam(req.query.status),
+      category: queryStrParam(req.query.category),
+      workspaceIds: getAuthorizedWorkspaceIds(req, config, 'research:read'),
+    });
+    res.json({ experiments });
+  });
+
+  router.get('/research/experiments/:id', requirePermission(db, config, 'research:read'), (req, res) => {
+    const experiment = getResearchExperimentById(db, req.params.id);
+    if (!experiment) {
+      res.status(404).json({ error: 'Research experiment not found.', code: 'EXPERIMENT_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, experiment.workspaceId, 'research:read')) {
+      return;
+    }
+    res.json({ experiment });
+  });
+
+  router.post('/research/experiments', requirePermission(db, config, 'research:manage'), (req, res) => {
     const parsed = CreateExperimentSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
       return;
     }
+    const workspaceId = resolveCreationWorkspaceId(
+      db,
+      config,
+      req,
+      res,
+      'research:manage',
+      parsed.data.workspaceId,
+    );
+    if (!workspaceId) return;
+
     const id = `EXP-${randomUUID().slice(0, 6).toUpperCase()}`;
     const now = new Date().toISOString();
+    const uniqueEngines = Array.from(new Set(parsed.data.enginesPlanned));
     db.prepare(
       `INSERT INTO research_experiments (
          id, workspace_id, title, hypothesis, target_category, engines_planned_json,
-         status, dataset_ref, provenance, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, 'backend_persisted', ?, ?)`,
+         status, dataset_ref, dataset_sha256, dataset_metadata_json, provenance, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, 'backend_persisted', ?, ?)`,
     ).run(
       id,
-      'ws-default',
+      workspaceId,
       parsed.data.title,
       parsed.data.hypothesis,
       parsed.data.targetCategory,
-      JSON.stringify(parsed.data.enginesPlanned),
+      JSON.stringify(uniqueEngines),
       parsed.data.datasetRef,
+      parsed.data.datasetSha256 ? parsed.data.datasetSha256.toLowerCase() : null,
+      parsed.data.datasetMetadata ? JSON.stringify(parsed.data.datasetMetadata) : null,
       now,
       now,
     );
     appendServerAuditLog(db, {
-      actor: 'local-session',
+      workspaceId,
+      actor: getActorLabel(req),
       action: 'research_experiment_created',
       resourceType: 'research_experiment',
       resourceId: id,
       details: `Created experiment "${parsed.data.title}".`,
     });
-    res.status(201).json({
-      experiment: {
-        id,
-        title: parsed.data.title,
-        hypothesis: parsed.data.hypothesis,
-        targetCategory: parsed.data.targetCategory,
-        enginesPlanned: parsed.data.enginesPlanned,
-        status: 'draft',
-        datasetRef: parsed.data.datasetRef,
-        provenance: 'backend_persisted',
-        updatedAt: now,
-      },
-    });
+    res.status(201).json({ experiment: getResearchExperimentById(db, id) });
   });
 
-  router.get('/cicd/policies', (_req, res) => {
-    const rows = db
-      .prepare('SELECT * FROM cicd_policies ORDER BY updated_at DESC')
-      .all() as Array<Record<string, unknown>>;
+  router.patch('/research/experiments/:id', requirePermission(db, config, 'research:manage'), (req, res) => {
+    const parsed = UpdateExperimentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const existing = getResearchExperimentById(db, req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Research experiment not found.', code: 'EXPERIMENT_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'research:manage')) {
+      return;
+    }
+
+    if (parsed.data.status && parsed.data.status !== existing.status) {
+      const check = checkResearchStatusTransition(existing.status, parsed.data.status);
+      if (!check.allowed) {
+        res.status(409).json({
+          error: check.reason ?? 'Invalid research experiment transition.',
+          code: check.code ?? 'INVALID_STATUS_TRANSITION',
+        });
+        return;
+      }
+    }
+
+    const nextTitle = parsed.data.title ?? existing.title;
+    const nextHypothesis = parsed.data.hypothesis ?? existing.hypothesis;
+    const nextCategory = parsed.data.targetCategory ?? existing.targetCategory;
+    const nextEngines = parsed.data.enginesPlanned
+      ? Array.from(new Set(parsed.data.enginesPlanned))
+      : existing.enginesPlanned;
+    const nextDatasetRef =
+      parsed.data.datasetRef !== undefined ? parsed.data.datasetRef : existing.datasetRef;
+    const nextDatasetSha256 =
+      parsed.data.datasetSha256 !== undefined
+        ? (parsed.data.datasetSha256 ? parsed.data.datasetSha256.toLowerCase() : null)
+        : (existing.datasetSha256 ?? null);
+    const nextDatasetMeta =
+      parsed.data.datasetMetadata !== undefined
+        ? (parsed.data.datasetMetadata ? JSON.stringify(parsed.data.datasetMetadata) : null)
+        : (existing.datasetMetadata ? JSON.stringify(existing.datasetMetadata) : null);
+    const nextStatus = parsed.data.status ?? existing.status;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE research_experiments
+       SET title = ?, hypothesis = ?, target_category = ?, engines_planned_json = ?,
+           dataset_ref = ?, dataset_sha256 = ?, dataset_metadata_json = ?, status = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      nextTitle,
+      nextHypothesis,
+      nextCategory,
+      JSON.stringify(nextEngines),
+      nextDatasetRef,
+      nextDatasetSha256,
+      nextDatasetMeta,
+      nextStatus,
+      now,
+      existing.id,
+    );
+
+    appendServerAuditLog(db, {
+      workspaceId: existing.workspaceId ?? null,
+      actor: getActorLabel(req),
+      action:
+        nextStatus !== existing.status
+          ? 'research_experiment_status_updated'
+          : 'research_experiment_updated',
+      resourceType: 'research_experiment',
+      resourceId: existing.id,
+      details:
+        nextStatus !== existing.status
+          ? `Transitioned status from ${existing.status} to ${nextStatus}.`
+          : `Updated research experiment metadata (${nextTitle}).`,
+    });
+
+    res.json({ experiment: getResearchExperimentById(db, existing.id) });
+  });
+
+  router.post('/research/experiments/:id/notes', requirePermission(db, config, 'research:manage'), (req, res) => {
+    const parsed = CreateExperimentNoteSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const existing = getResearchExperimentById(db, req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Research experiment not found.', code: 'EXPERIMENT_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'research:manage')) {
+      return;
+    }
+
+    const createdNote = appendResearchExperimentNote(db, {
+      experimentId: existing.id,
+      author: req.auth.authenticated ? getActorLabel(req) : parsed.data.author,
+      note: parsed.data.note,
+      workspaceId: existing.workspaceId ?? null,
+    });
+
+    const updated = getResearchExperimentById(db, existing.id);
+    res.status(201).json({ note: createdNote, experiment: updated });
+  });
+
+  router.post('/research/experiments/:id/jobs', requirePermission(db, config, 'research:manage'), (req, res) => {
+    const parsed = LinkExperimentJobSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const existing = getResearchExperimentById(db, req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Research experiment not found.', code: 'EXPERIMENT_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'research:manage')) {
+      return;
+    }
+    const job = getJobById(db, parsed.data.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Referenced assessment job not found.', code: 'JOB_NOT_FOUND' });
+      return;
+    }
+    if (job.workspaceId !== existing.workspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: linked job must belong to the same workspace.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+
+    linkResearchExperimentJob(db, {
+      experimentId: existing.id,
+      jobId: job.id,
+      linkedBy: getActorLabel(req),
+    });
+    appendServerAuditLog(db, {
+      workspaceId: existing.workspaceId ?? null,
+      actor: getActorLabel(req),
+      action: 'research_experiment_job_linked',
+      resourceType: 'research_experiment',
+      resourceId: existing.id,
+      details: `jobId=${job.id} linked (state=${job.state}, executionMode=${job.executionMode ?? 'not_recorded'}).`,
+    });
+    db.prepare('UPDATE research_experiments SET updated_at = ? WHERE id = ?').run(
+      new Date().toISOString(),
+      existing.id,
+    );
+
+    res.status(201).json({ experiment: getResearchExperimentById(db, existing.id) });
+  });
+
+  // ---------- CI/CD & DevSecOps ----------
+
+  router.get('/cicd/policies', requirePermission(db, config, 'cicd:read'), (req, res) => {
+    const workspaceIds = getAuthorizedWorkspaceIds(req, config, 'cicd:read');
+    res.json({ policies: listCicdPolicies(db, { workspaceIds }) });
+  });
+
+  router.get('/cicd/policies/:id', requirePermission(db, config, 'cicd:read'), (req, res) => {
+    const policy = getCicdPolicyById(db, req.params.id);
+    if (!policy) {
+      res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, policy.workspaceId, 'cicd:read')) {
+      return;
+    }
     res.json({
-      policies: rows.map((row) => ({
-        id: String(row.id),
-        name: String(row.name),
-        triggerType: String(row.trigger_type),
-        failSeverityThreshold: String(row.fail_severity_threshold),
-        requiredEngines: JSON.parse(String(row.required_engines_json)),
-        exportFormat: String(row.export_format),
-        enabled: Boolean(row.enabled),
-        notes: String(row.notes),
-        updatedAt: String(row.updated_at),
-      })),
+      policy,
+      events: listCicdWebhookEvents(db, policy.id, {
+        workspaceIds: policy.workspaceId ? [policy.workspaceId] : undefined,
+      }),
     });
   });
 
-  router.get('/audit', (_req, res) => {
-    const rows = db
-      .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100')
-      .all() as Array<Record<string, unknown>>;
+  router.post('/cicd/policies', requirePermission(db, config, 'cicd:manage'), (req, res) => {
+    const parsed = CreateCicdPolicySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const workspaceId = resolveCreationWorkspaceId(
+      db,
+      config,
+      req,
+      res,
+      'cicd:manage',
+      parsed.data.workspaceId,
+    );
+    if (!workspaceId) return;
+
+    const id = `POL-${randomUUID().slice(0, 6).toUpperCase()}`;
+    const now = new Date().toISOString();
+    const uniqueEngines = Array.from(new Set(parsed.data.requiredEngines));
+
+    db.prepare(
+      `INSERT INTO cicd_policies (
+         id, workspace_id, name, trigger_type, fail_severity_threshold, required_engines_json,
+         export_format, enabled, notes, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      workspaceId,
+      parsed.data.name,
+      parsed.data.triggerType,
+      parsed.data.failSeverityThreshold,
+      JSON.stringify(uniqueEngines),
+      parsed.data.exportFormat,
+      parsed.data.enabled ? 1 : 0,
+      parsed.data.notes,
+      now,
+      now,
+    );
+
+    appendServerAuditLog(db, {
+      workspaceId,
+      actor: getActorLabel(req),
+      action: 'cicd_policy_created',
+      resourceType: 'cicd_policy',
+      resourceId: id,
+      details: `Created policy "${parsed.data.name}" (threshold=${parsed.data.failSeverityThreshold}, enabled=${parsed.data.enabled}).`,
+    });
+
+    res.status(201).json({ policy: getCicdPolicyById(db, id) });
+  });
+
+  router.patch('/cicd/policies/:id', requirePermission(db, config, 'cicd:manage'), (req, res) => {
+    const parsed = UpdateCicdPolicySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const existing = getCicdPolicyById(db, req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'cicd:manage')) {
+      return;
+    }
+
+    const nextName = parsed.data.name ?? existing.name;
+    const nextTrigger = parsed.data.triggerType ?? existing.triggerType;
+    const nextThreshold = parsed.data.failSeverityThreshold ?? existing.failSeverityThreshold;
+    const nextEngines = parsed.data.requiredEngines
+      ? Array.from(new Set(parsed.data.requiredEngines))
+      : existing.requiredEngines;
+    const nextFormat = parsed.data.exportFormat ?? existing.exportFormat;
+    const nextEnabled = parsed.data.enabled !== undefined ? parsed.data.enabled : existing.enabled;
+    const nextNotes = parsed.data.notes !== undefined ? parsed.data.notes : existing.notes;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE cicd_policies
+       SET name = ?, trigger_type = ?, fail_severity_threshold = ?, required_engines_json = ?,
+           export_format = ?, enabled = ?, notes = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      nextName,
+      nextTrigger,
+      nextThreshold,
+      JSON.stringify(nextEngines),
+      nextFormat,
+      nextEnabled ? 1 : 0,
+      nextNotes,
+      now,
+      existing.id,
+    );
+
+    appendServerAuditLog(db, {
+      workspaceId: existing.workspaceId ?? null,
+      actor: getActorLabel(req),
+      action: 'cicd_policy_updated',
+      resourceType: 'cicd_policy',
+      resourceId: existing.id,
+      details: `Updated policy "${nextName}" (enabled=${nextEnabled}, threshold=${nextThreshold}).`,
+    });
+
+    res.json({ policy: getCicdPolicyById(db, existing.id) });
+  });
+
+  router.post('/cicd/policies/:id/evaluate', requirePermission(db, config, 'cicd:manage'), (req, res) => {
+    const policy = getCicdPolicyById(db, req.params.id);
+    if (!policy) {
+      res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, policy.workspaceId, 'cicd:manage')) {
+      return;
+    }
+    const evaluation = evaluatePolicyAgainstDatabase(db, policy);
+    const result = recordCicdEventAtomic(db, {
+      policy,
+      eventType: 'local_evaluation',
+      idempotencyKey: `local-eval-${policy.id}-${randomUUID()}`,
+      payloadSha256: computeCicdPayloadSha256({
+        policyId: policy.id,
+        threshold: policy.failSeverityThreshold,
+        requiredEngines: policy.requiredEngines,
+        matchingFindingIds: evaluation.matchingFindingIds,
+        unavailableEngines: evaluation.unavailableEngines,
+        evaluatedAt: evaluation.evaluatedAt,
+      }),
+      decision: evaluation.decision,
+      details: `Local gate evaluation for "${policy.name}": ${evaluation.decision}. ${evaluation.reason}`,
+      actor: getActorLabel(req),
+    });
+    if (result.status === 'duplicate') {
+      res.status(409).json({
+        error: `Duplicate event rejected: idempotency key already recorded as ${result.existingEventId ?? 'existing'}.`,
+        code: 'DUPLICATE_EVENT',
+      });
+      return;
+    }
+
+    res.json({ evaluation, event: result.event });
+  });
+
+  router.get('/cicd/events', requirePermission(db, config, 'cicd:read'), (req, res) => {
+    const policyId = queryStrParam(req.query.policyId);
+    if (policyId) {
+      const policy = getCicdPolicyById(db, policyId);
+      if (!policy) {
+        res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
+        return;
+      }
+      if (!assertWorkspaceAccess(db, config, req, res, policy.workspaceId, 'cicd:read')) {
+        return;
+      }
+    }
+    const workspaceIds = getAuthorizedWorkspaceIds(req, config, 'cicd:read');
+    res.json({ events: listCicdWebhookEvents(db, policyId, { workspaceIds }) });
+  });
+
+  router.post('/cicd/events/local', requirePermission(db, config, 'cicd:manage'), (req, res) => {
+    const parsed = LocalCicdEventSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const policy = getCicdPolicyById(db, parsed.data.policyId);
+    if (!policy) {
+      res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, policy.workspaceId, 'cicd:manage')) {
+      return;
+    }
+
+    const evaluation = evaluatePolicyAgainstDatabase(db, policy);
+    const payloadSha256 = computeCicdPayloadSha256({
+      ...parsed.data,
+      localEvaluationMode: 'local_demo_only',
+    });
+    const result = recordCicdEventAtomic(db, {
+      policy,
+      eventType: parsed.data.eventType,
+      idempotencyKey: parsed.data.idempotencyKey,
+      payloadSha256,
+      decision: evaluation.decision,
+      details: `Local demo event "${parsed.data.eventType}" (key=${parsed.data.idempotencyKey}) evaluated to ${evaluation.decision}. External webhook auth remains unconfigured.`,
+      actor: getActorLabel(req),
+    });
+    if (result.status === 'duplicate') {
+      res.status(409).json({
+        error: `Duplicate event rejected: idempotency key "${parsed.data.idempotencyKey}" already recorded as ${result.existingEventId ?? 'existing'}.`,
+        code: 'DUPLICATE_EVENT',
+      });
+      return;
+    }
+
+    res.status(201).json({ event: result.event, evaluation });
+  });
+
+  // External webhook intake: blocked until HMAC verification is configured,
+  // and strictly HMAC-SHA256 verified with raw-Buffer body, canonical idempotency-bound signature,
+  // timestamp replay protection, disabled-policy rejection, and atomic idempotency when enabled.
+  router.post('/cicd/webhooks', (req, res) => {
+    const verification = verifyWebhookRequest({
+      rawBody: req.body,
+      signatureHeader:
+        typeof req.headers[WEBHOOK_SIGNATURE_HEADER] === 'string'
+          ? req.headers[WEBHOOK_SIGNATURE_HEADER]
+          : undefined,
+      timestampHeader:
+        typeof req.headers[WEBHOOK_TIMESTAMP_HEADER] === 'string'
+          ? req.headers[WEBHOOK_TIMESTAMP_HEADER]
+          : undefined,
+      idempotencyKeyHeader:
+        typeof req.headers[WEBHOOK_IDEMPOTENCY_HEADER] === 'string'
+          ? req.headers[WEBHOOK_IDEMPOTENCY_HEADER]
+          : undefined,
+      webhookConfig: config.webhook,
+    });
+
+    if (!verification.ok) {
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: 'external-webhook',
+        action:
+          verification.code === 'EXTERNAL_WEBHOOK_BLOCKED'
+            ? 'cicd_external_webhook_blocked'
+            : 'cicd_external_webhook_rejected',
+        resourceType: 'cicd_webhook',
+        resourceId: verification.code,
+        details: `Rejected webhook intake (${verification.code}): ${verification.error}`,
+      });
+      res.status(verification.status).json({
+        error: verification.error,
+        code: verification.code,
+      });
+      return;
+    }
+
+    const rawBody = req.body as Buffer;
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: 'external-webhook',
+        action: 'cicd_external_webhook_rejected',
+        resourceType: 'cicd_webhook',
+        resourceId: 'INVALID_JSON',
+        details: 'Rejected signed webhook with malformed JSON body.',
+      });
+      res.status(400).json({ error: 'Malformed JSON webhook payload.', code: 'INVALID_JSON' });
+      return;
+    }
+
+    const parsedPayload = SignedWebhookPayloadSchema.safeParse(parsedJson);
+    if (!parsedPayload.success) {
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: 'external-webhook',
+        action: 'cicd_external_webhook_rejected',
+        resourceType: 'cicd_webhook',
+        resourceId: 'VALIDATION_ERROR',
+        details: `Rejected signed webhook payload schema failure: ${formatZodError(parsedPayload.error)}`,
+      });
+      res.status(400).json({ error: formatZodError(parsedPayload.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+
+    const policy = getCicdPolicyById(db, parsedPayload.data.policyId);
+    if (!policy) {
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: 'external-webhook:hmac-verified',
+        action: 'cicd_external_webhook_rejected',
+        resourceType: 'cicd_webhook',
+        resourceId: 'POLICY_NOT_FOUND',
+        details: 'Rejected HMAC-verified webhook targeting an unknown CI/CD policy.',
+      });
+      res.status(404).json({ error: 'Referenced CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
+      return;
+    }
+    if (!policy.enabled) {
+      appendServerAuditLog(db, {
+        workspaceId: policy.workspaceId ?? null,
+        actor: 'external-webhook',
+        action: 'cicd_external_webhook_rejected',
+        resourceType: 'cicd_policy',
+        resourceId: policy.id,
+        details: `Rejected HMAC-verified webhook targeting disabled policy "${policy.name}".`,
+      });
+      res.status(409).json({
+        error: `CI/CD policy "${policy.name}" is disabled and cannot accept webhook events.`,
+        code: 'POLICY_DISABLED',
+      });
+      return;
+    }
+
+    const evaluation = evaluatePolicyAgainstDatabase(db, policy);
+    const result = recordCicdEventAtomic(db, {
+      policy,
+      eventType: parsedPayload.data.eventType,
+      idempotencyKey: verification.idempotencyKey,
+      payloadSha256: verification.payloadSha256,
+      decision: evaluation.decision,
+      actor: 'external-webhook:hmac-verified',
+      auditAction: 'cicd_signed_webhook_accepted',
+      duplicateAuditAction: 'cicd_external_webhook_replayed',
+      details: `Accepted HMAC-verified webhook "${parsedPayload.data.eventType}" for policy "${policy.name}" (decision=${evaluation.decision}).`,
+    });
+    if (result.status === 'duplicate') {
+      res.status(409).json({
+        error: `Duplicate webhook rejected: idempotency key already recorded as ${result.existingEventId ?? 'existing'}.`,
+        code: 'DUPLICATE_EVENT',
+      });
+      return;
+    }
+
+    res.status(201).json({ event: result.event, evaluation });
+  });
+
+  router.get('/cicd/sarif', requirePermission(db, config, 'reports:export'), (req, res) => {
+    const findings = listFindings(db, {
+      workspaceIds: getAuthorizedWorkspaceIds(req, config, 'reports:export'),
+    });
+    res.json(buildSarifExport(findings));
+  });
+
+  // ---------- Governance & Compliance ----------
+
+  router.get('/governance/controls', requirePermission(db, config, 'governance:read'), (req, res) => {
+    const allowedWs = getAuthorizedWorkspaceIds(req, config, 'governance:read');
+    const controls = listGovernanceControls(db, {
+      q: queryStrParam(req.query.q),
+      framework: queryStrParam(req.query.framework),
+      domain: queryStrParam(req.query.domain),
+      status: queryStrParam(req.query.status),
+      workspaceIds: allowedWs,
+    });
+    res.json({ controls });
+  });
+
+  router.get('/governance/controls/:id', requirePermission(db, config, 'governance:read'), (req, res) => {
+    const allowedWs = getAuthorizedWorkspaceIds(req, config, 'governance:read');
+    const control = getGovernanceControlById(db, req.params.id, { workspaceIds: allowedWs });
+    if (!control) {
+      res.status(404).json({ error: 'Governance control not found.', code: 'CONTROL_NOT_FOUND' });
+      return;
+    }
+    res.json({ control });
+  });
+
+  router.post(
+    '/governance/controls',
+    requirePermission(db, config, 'governance:manage', { globalAdminOnly: true }),
+    (req, res) => {
+      const parsed = CreateGovernanceControlSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+        return;
+      }
+      const dup = db
+        .prepare('SELECT id FROM governance_controls WHERE framework = ? AND control_code = ?')
+        .get(parsed.data.framework, parsed.data.controlCode) as { id: string } | undefined;
+      if (dup) {
+        res.status(409).json({
+          error: `Control "${parsed.data.framework} ${parsed.data.controlCode}" already exists (${dup.id}).`,
+          code: 'DUPLICATE_CONTROL',
+        });
+        return;
+      }
+
+      const id = `GOV-${randomUUID().slice(0, 6).toUpperCase()}`;
+      const now = new Date().toISOString();
+
+      db.prepare(
+        `INSERT INTO governance_controls (id, framework, control_code, title, domain, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        parsed.data.framework,
+        parsed.data.controlCode,
+        parsed.data.title,
+        parsed.data.domain,
+        parsed.data.status,
+        now,
+      );
+
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: getActorLabel(req),
+        action: 'governance_control_created',
+        resourceType: 'governance_control',
+        resourceId: id,
+        details: `Created control ${parsed.data.framework} ${parsed.data.controlCode} (status=${parsed.data.status}).`,
+      });
+
+      const allowedWs = getAuthorizedWorkspaceIds(req, config, 'governance:read');
+      res.status(201).json({ control: getGovernanceControlById(db, id, { workspaceIds: allowedWs }) });
+    },
+  );
+
+  router.patch(
+    '/governance/controls/:id',
+    requirePermission(db, config, 'governance:manage', { globalAdminOnly: true }),
+    (req, res) => {
+      const parsed = UpdateGovernanceControlSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+        return;
+      }
+      const existing = getGovernanceControlById(db, req.params.id, {
+        workspaceIds: getAuthorizedWorkspaceIds(req, config, 'governance:read'),
+      });
+      if (!existing) {
+        res.status(404).json({ error: 'Governance control not found.', code: 'CONTROL_NOT_FOUND' });
+        return;
+      }
+
+      const nextFramework = parsed.data.framework ?? existing.framework;
+      const nextCode = parsed.data.controlCode ?? existing.controlCode;
+      const nextTitle = parsed.data.title ?? existing.title;
+      const nextDomain = parsed.data.domain ?? existing.domain;
+      const nextStatus = parsed.data.status ?? existing.status;
+
+      if (nextFramework !== existing.framework || nextCode !== existing.controlCode) {
+        const dup = db
+          .prepare(
+            'SELECT id FROM governance_controls WHERE framework = ? AND control_code = ? AND id <> ?',
+          )
+          .get(nextFramework, nextCode, existing.id) as { id: string } | undefined;
+        if (dup) {
+          res.status(409).json({
+            error: `Control "${nextFramework} ${nextCode}" already exists (${dup.id}).`,
+            code: 'DUPLICATE_CONTROL',
+          });
+          return;
+        }
+      }
+
+      db.prepare(
+        `UPDATE governance_controls
+         SET framework = ?, control_code = ?, title = ?, domain = ?, status = ?
+         WHERE id = ?`,
+      ).run(nextFramework, nextCode, nextTitle, nextDomain, nextStatus, existing.id);
+
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: getActorLabel(req),
+        action:
+          nextStatus !== existing.status
+            ? 'governance_control_reviewed'
+            : 'governance_control_updated',
+        resourceType: 'governance_control',
+        resourceId: existing.id,
+        details:
+          nextStatus !== existing.status
+            ? `Status changed from ${existing.status} to ${nextStatus}.${
+                parsed.data.reviewNote ? ` Note: ${parsed.data.reviewNote}` : ''
+              }`
+            : `Updated control ${nextFramework} ${nextCode}.${
+                parsed.data.reviewNote ? ` Note: ${parsed.data.reviewNote}` : ''
+              }`,
+      });
+
+      const allowedWs = getAuthorizedWorkspaceIds(req, config, 'governance:read');
+      res.json({ control: getGovernanceControlById(db, existing.id, { workspaceIds: allowedWs }) });
+    },
+  );
+
+  router.post('/governance/controls/:id/evidence', requirePermission(db, config, 'governance:manage'), (req, res) => {
+    const parsed = CreateGovernanceEvidenceLinkSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const existing = getGovernanceControlById(db, req.params.id, {
+      workspaceIds: getAuthorizedWorkspaceIds(req, config, 'governance:read'),
+    });
+    if (!existing) {
+      res.status(404).json({ error: 'Governance control not found.', code: 'CONTROL_NOT_FOUND' });
+      return;
+    }
+
+    let evidenceWorkspaceId: string | null = null;
+    if (parsed.data.findingId) {
+      const finding = getFindingById(db, parsed.data.findingId);
+      if (!finding) {
+        res.status(404).json({ error: 'Referenced finding not found.', code: 'FINDING_NOT_FOUND' });
+        return;
+      }
+      if (!finding.workspaceId || !finding.workspaceId.trim()) {
+        res.status(403).json({
+          error: 'Forbidden: referenced finding has no valid workspace.',
+          code: 'WORKSPACE_FORBIDDEN',
+        });
+        return;
+      }
+      if (parsed.data.workspaceId && parsed.data.workspaceId !== finding.workspaceId) {
+        res.status(403).json({
+          error: 'Forbidden: supplied workspaceId does not match the referenced finding workspace.',
+          code: 'WORKSPACE_FORBIDDEN',
+        });
+        return;
+      }
+      if (!assertWorkspaceAccess(db, config, req, res, finding.workspaceId, 'governance:manage')) {
+        return;
+      }
+      evidenceWorkspaceId = finding.workspaceId;
+    } else if (req.auth.authenticated && req.auth.user) {
+      if (req.auth.user.globalRole === 'platform_admin') {
+        if (parsed.data.workspaceId) {
+          const resolvedWs = resolveCreationWorkspaceId(
+            db,
+            config,
+            req,
+            res,
+            'governance:manage',
+            parsed.data.workspaceId,
+          );
+          if (!resolvedWs) return;
+          evidenceWorkspaceId = resolvedWs;
+        } else {
+          // Global findingless evidence on shared controls is permitted only for platform_admin.
+          evidenceWorkspaceId = null;
+        }
+      } else {
+        // Workspace-scoped users MUST attach findingless evidence strictly within an authorized workspace.
+        const resolvedWs = resolveCreationWorkspaceId(
+          db,
+          config,
+          req,
+          res,
+          'governance:manage',
+          parsed.data.workspaceId,
+        );
+        if (!resolvedWs) return;
+        evidenceWorkspaceId = resolvedWs;
+      }
+    } else if (parsed.data.workspaceId) {
+      const resolvedWs = resolveCreationWorkspaceId(
+        db,
+        config,
+        req,
+        res,
+        'governance:manage',
+        parsed.data.workspaceId,
+      );
+      if (!resolvedWs) return;
+      evidenceWorkspaceId = resolvedWs;
+    }
+
+    const linkId = `EVL-${randomUUID().slice(0, 6).toUpperCase()}`;
+    const now = new Date().toISOString();
+
+    // Attaching evidence MUST NOT automatically mark a control satisfied/reviewed.
+    db.prepare(
+      `INSERT INTO governance_evidence_links (
+         id, control_id, workspace_id, finding_id, evidence_note, provenance, created_at
+       ) VALUES (?, ?, ?, ?, ?, 'backend_persisted', ?)`,
+    ).run(
+      linkId,
+      existing.id,
+      evidenceWorkspaceId,
+      parsed.data.findingId ?? null,
+      parsed.data.evidenceNote,
+      now,
+    );
+
+    appendServerAuditLog(db, {
+      workspaceId: evidenceWorkspaceId,
+      actor: getActorLabel(req),
+      action: 'governance_evidence_linked',
+      resourceType: 'governance_control',
+      resourceId: existing.id,
+      details: `Linked evidence ${linkId}${
+        parsed.data.findingId ? ` (findingId=${parsed.data.findingId})` : ''
+      }. Control status remains "${existing.status}" pending manual review.`,
+    });
+
+    const allowedWs = getAuthorizedWorkspaceIds(req, config, 'governance:read');
+    res.status(201).json({
+      control: getGovernanceControlById(db, existing.id, { workspaceIds: allowedWs }),
+      linkId,
+    });
+  });
+
+  router.delete('/governance/evidence/:linkId', requirePermission(db, config, 'governance:manage'), (req, res) => {
+    const link = db
+      .prepare('SELECT id, control_id, workspace_id, finding_id FROM governance_evidence_links WHERE id = ?')
+      .get(req.params.linkId) as
+      | { id: string; control_id: string; workspace_id: string | null; finding_id: string | null }
+      | undefined;
+    if (!link) {
+      res.status(404).json({ error: 'Evidence link not found.', code: 'EVIDENCE_LINK_NOT_FOUND' });
+      return;
+    }
+
+    let resolvedWorkspaceId: string | null = link.workspace_id;
+    if (link.finding_id) {
+      const finding = getFindingById(db, link.finding_id);
+      if (!finding || !finding.workspaceId || !finding.workspaceId.trim()) {
+        if (req.auth.authenticated && req.auth.user?.globalRole !== 'platform_admin') {
+          res.status(403).json({
+            error: 'Forbidden: referenced finding workspace cannot be verified.',
+            code: 'WORKSPACE_FORBIDDEN',
+          });
+          return;
+        }
+      } else {
+        if (!assertWorkspaceAccess(db, config, req, res, finding.workspaceId, 'governance:manage')) {
+          return;
+        }
+        resolvedWorkspaceId = finding.workspaceId;
+      }
+    } else if (link.workspace_id) {
+      if (!assertWorkspaceAccess(db, config, req, res, link.workspace_id, 'governance:manage')) {
+        return;
+      }
+    } else if (req.auth.authenticated && req.auth.user?.globalRole !== 'platform_admin') {
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: getActorLabel(req),
+        action: 'authorization_denied',
+        resourceType: 'governance_evidence_link',
+        resourceId: link.id,
+        details: 'Denied non-admin deletion of global findingless governance evidence link.',
+      });
+      res.status(403).json({
+        error: 'Forbidden: only platform administrators can remove global findingless evidence links.',
+        code: 'FORBIDDEN',
+      });
+      return;
+    }
+
+    db.prepare('DELETE FROM governance_evidence_links WHERE id = ?').run(link.id);
+    appendServerAuditLog(db, {
+      workspaceId: resolvedWorkspaceId,
+      actor: getActorLabel(req),
+      action: 'governance_evidence_removed',
+      resourceType: 'governance_control',
+      resourceId: link.control_id,
+      details: `Removed evidence link ${link.id}${
+        link.finding_id ? ` (findingId=${link.finding_id})` : ''
+      }.`,
+    });
+
+    const allowedWs = getAuthorizedWorkspaceIds(req, config, 'governance:read');
+    res.json({
+      deleted: true,
+      id: link.id,
+      control: getGovernanceControlById(db, link.control_id, { workspaceIds: allowedWs }),
+    });
+  });
+
+  router.get('/audit', requirePermission(db, config, 'audit:read'), (req, res) => {
+    const allowedWs = getAuthorizedWorkspaceIds(req, config, 'audit:read');
+    let rows: Array<Record<string, unknown>>;
+    if (Array.isArray(allowedWs)) {
+      if (allowedWs.length === 0) {
+        res.json({ logs: [] });
+        return;
+      }
+      const placeholders = allowedWs.map(() => '?').join(', ');
+      rows = db
+        .prepare(
+          `SELECT * FROM audit_logs WHERE workspace_id IN (${placeholders}) ORDER BY created_at DESC LIMIT 100`,
+        )
+        .all(...allowedWs) as Array<Record<string, unknown>>;
+    } else {
+      rows = db
+        .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100')
+        .all() as Array<Record<string, unknown>>;
+    }
     res.json({
       logs: rows.map((row) => ({
         id: String(row.id),
+        workspaceId: row.workspace_id ? String(row.workspace_id) : null,
         timestamp: String(row.created_at),
         actor: String(row.actor),
         action: String(row.action),

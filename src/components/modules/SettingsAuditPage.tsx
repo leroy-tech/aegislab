@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Download, RefreshCw, Search, Trash2 } from 'lucide-react';
-import { apiClient } from '../../services/api/client';
-import type { DataPreviewMode, SessionAuditEntry, UiPreferences } from '../../types/domain';
+import { Download, Lock, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
+import { apiClient, type BackendHealthSnapshot } from '../../services/api/client';
+import type {
+  AuthUser,
+  DataPreviewMode,
+  SessionAuditEntry,
+  UiPreferences,
+} from '../../types/domain';
+import { ROLE_LABELS, USER_ROLES, type UserRole } from '../../utils/authPolicy';
 import {
   formatShortTime,
   serializeAuditLogCsv,
@@ -38,10 +45,18 @@ export function SettingsAuditPage({
   onClearAuditLog,
   onRecordExport,
 }: SettingsAuditPageProps) {
+  const { authStatus, can, signInDevLocal, logout, refreshAuth } = useAuth();
   const [categoryFilter, setCategoryFilter] = useState<'all' | SessionAuditEntry['category']>('all');
   const [query, setQuery] = useState('');
   const [serverLogs, setServerLogs] = useState<ServerAuditRow[]>([]);
   const [serverLogState, setServerLogState] = useState<'loading' | 'ready' | 'offline'>('loading');
+  const [health, setHealth] = useState<BackendHealthSnapshot | null>(null);
+  const [users, setUsers] = useState<AuthUser[]>([]);
+  const [securityMessage, setSecurityMessage] = useState<string | null>(null);
+  const [devEmail, setDevEmail] = useState('analyst@local.invalid');
+  const [devDisplayName, setDevDisplayName] = useState('Local Analyst');
+  const [devRole, setDevRole] = useState<UserRole>('security_analyst');
+  const [authBusy, setAuthBusy] = useState(false);
 
   const loadServerAudit = () => {
     setServerLogState('loading');
@@ -56,9 +71,57 @@ export function SettingsAuditPage({
       });
   };
 
+  const loadHealthAndUsers = () => {
+    apiClient
+      .getHealth()
+      .then((res) => setHealth(res))
+      .catch(() => setHealth(null));
+    if (authStatus?.authenticated && can('users:admin')) {
+      apiClient
+        .listUsers()
+        .then((res) => setUsers(res.users))
+        .catch(() => setUsers([]));
+    } else {
+      setUsers([]);
+    }
+  };
+
   useEffect(() => {
     loadServerAudit();
-  }, []);
+    loadHealthAndUsers();
+  }, [authStatus?.authenticated, authStatus?.user?.id]);
+
+  const handleDevSignIn = async () => {
+    setAuthBusy(true);
+    setSecurityMessage(null);
+    try {
+      await signInDevLocal({
+        email: devEmail.trim(),
+        displayName: devDisplayName.trim(),
+        role: devRole,
+      });
+      setSecurityMessage(
+        `Started development-only local session as ${ROLE_LABELS[devRole]}. auth.configured remains false.`,
+      );
+      loadServerAudit();
+    } catch (error) {
+      setSecurityMessage(error instanceof Error ? error.message : 'Unable to start dev session.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleChangeUserRole = async (userId: string, nextRole: UserRole) => {
+    setSecurityMessage(null);
+    try {
+      await apiClient.updateUserRole(userId, nextRole);
+      setSecurityMessage(`Updated user ${userId} to ${ROLE_LABELS[nextRole]}.`);
+      loadHealthAndUsers();
+      loadServerAudit();
+    } catch (error) {
+      setSecurityMessage(error instanceof Error ? error.message : 'Unable to update user role.');
+    }
+  };
 
   const filteredEntries = useMemo(() => {
     const normalized = query.trim().toLowerCase();
@@ -150,6 +213,207 @@ export function SettingsAuditPage({
       </div>
 
       <SectionPanel
+        title="Authentication, Access Control &amp; Webhook Security"
+        subtitle="Live security boundary posture reported by the Express backend. Real OIDC authentication and external assessment execution remain disabled until verified."
+        action={
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              void refreshAuth();
+              loadHealthAndUsers();
+            }}
+          >
+            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Refresh</span>
+          </Button>
+        }
+        bodyClassName="space-y-4"
+      >
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-md border border-[var(--border)] p-3.5 space-y-1">
+            <div className="text-[11px] font-medium text-[var(--ink-muted)] flex items-center gap-1.5">
+              <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Identity Provider (OIDC)</span>
+            </div>
+            <div className="text-sm font-semibold text-[var(--ink)]">
+              {authStatus?.configured
+                ? 'Configured & Verified'
+                : authStatus?.oidcConfigured
+                  ? 'Pending Verification'
+                  : 'Not Configured'}
+            </div>
+            <div className="text-[11px] text-[var(--ink-muted)]">
+              auth.configured = {String(Boolean(authStatus?.configured))}
+            </div>
+          </div>
+
+          <div className="rounded-md border border-[var(--border)] p-3.5 space-y-1">
+            <div className="text-[11px] font-medium text-[var(--ink-muted)] flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Active Session / Role</span>
+            </div>
+            <div className="text-sm font-semibold text-[var(--ink)]">
+              {authStatus?.authenticated && authStatus.user
+                ? ROLE_LABELS[authStatus.user.globalRole]
+                : 'Unauthenticated Preview'}
+            </div>
+            <div className="text-[11px] text-[var(--ink-muted)]">
+              {authStatus?.authenticated && authStatus.user
+                ? `${authStatus.user.email} (${authStatus.permissions.length} perms)`
+                : authStatus?.enforced
+                  ? 'Auth enforced on API routes'
+                  : 'Local preview mode (non-admin)'}
+            </div>
+          </div>
+
+          <div className="rounded-md border border-[var(--border)] p-3.5 space-y-1">
+            <div className="text-[11px] font-medium text-[var(--ink-muted)]">Webhook Intake (HMAC)</div>
+            <div className="text-sm font-semibold text-[var(--ink)]">
+              {authStatus?.webhook.configured ? 'HMAC Verification Active' : 'Blocked (Unconfigured)'}
+            </div>
+            <div className="text-[11px] text-[var(--ink-muted)]">
+              Max {Math.round((authStatus?.webhook.maxPayloadBytes ?? 262144) / 1024)} KB · ±
+              {authStatus?.webhook.maxSkewSeconds ?? 300}s window
+            </div>
+          </div>
+
+          <div className="rounded-md border border-[var(--border)] p-3.5 space-y-1">
+            <div className="text-[11px] font-medium text-[var(--ink-muted)]">External Execution</div>
+            <div className="text-sm font-semibold text-[var(--ink)]">Disabled</div>
+            <div className="text-[11px] text-[var(--ink-muted)]">
+              SQLite: {health ? `${health.database.tableCount} tables · ${health.database.migrationsApplied} migrations` : 'Checking...'}
+              {health?.database.foreignKeysOk === false ? ' (FK issue)' : health ? ' · FK OK' : ''}
+            </div>
+          </div>
+        </div>
+
+        {securityMessage ? (
+          <div className="rounded-md border border-[var(--border)] bg-[var(--surface-subtle)] px-3.5 py-2 text-xs text-[var(--ink-secondary)]">
+            {securityMessage}
+          </div>
+        ) : null}
+
+        {authStatus?.authenticated ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)] text-xs">
+            <span className="text-[var(--ink-secondary)]">
+              Signed in as <strong className="text-[var(--ink)]">{authStatus.user?.displayName}</strong>{' '}
+              ({authStatus.mode}). CSRF token is held strictly in memory.
+            </span>
+            <Button variant="secondary" size="sm" onClick={() => void logout()}>
+              Sign out
+            </Button>
+          </div>
+        ) : null}
+
+        {authStatus?.devAuthEnabled ? (
+          <div className="rounded-md border border-dashed border-[var(--border)] bg-[var(--surface-subtle)] p-4 space-y-3">
+            <div>
+              <div className="text-xs font-semibold text-[var(--ink)]">
+                Development-Only Local Session (ENABLE_DEV_AUTH=true)
+              </div>
+              <p className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                Available strictly outside production for testing RBAC permissions. Never enables
+                external execution or marks OIDC authentication configured.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+              <input
+                type="email"
+                value={devEmail}
+                onChange={(e) => setDevEmail(e.target.value)}
+                aria-label="Development session email"
+                className="h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+              />
+              <input
+                type="text"
+                value={devDisplayName}
+                onChange={(e) => setDevDisplayName(e.target.value)}
+                aria-label="Development session display name"
+                className="h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+              />
+              <select
+                value={devRole}
+                onChange={(e) => setDevRole(e.target.value as UserRole)}
+                aria-label="Development session role"
+                className="h-8 px-2 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+              >
+                {USER_ROLES.map((r) => (
+                  <option key={r} value={r}>
+                    {ROLE_LABELS[r]}
+                  </option>
+                ))}
+              </select>
+              <Button size="sm" onClick={() => void handleDevSignIn()} disabled={authBusy}>
+                Start Local Session
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-[var(--ink-muted)]">
+            Real OIDC sign-in requires configuring <code className="font-mono">OIDC_ISSUER_URL</code>,{' '}
+            <code className="font-mono">OIDC_CLIENT_ID</code>,{' '}
+            <code className="font-mono">OIDC_CLIENT_SECRET</code>, and{' '}
+            <code className="font-mono">OIDC_REDIRECT_URI</code> on the server.
+          </p>
+        )}
+
+        {authStatus?.authenticated && can('users:admin') && users.length > 0 ? (
+          <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
+            <div className="text-xs font-semibold text-[var(--ink)]">User Role Management (Admin)</div>
+            <DataTable<AuthUser>
+              ariaLabel="User role management"
+              rowKey={(u) => u.id}
+              rows={users}
+              columns={[
+                {
+                  key: 'user',
+                  header: 'User',
+                  render: (u) => (
+                    <div>
+                      <div className="text-xs font-medium text-[var(--ink)]">{u.displayName}</div>
+                      <div className="text-[11px] text-[var(--ink-muted)]">{u.email}</div>
+                    </div>
+                  ),
+                },
+                {
+                  key: 'role',
+                  header: 'Role',
+                  render: (u) => (
+                    <select
+                      aria-label={`Role for ${u.email}`}
+                      value={u.globalRole}
+                      disabled={u.id === authStatus.user?.id}
+                      onChange={(e) => void handleChangeUserRole(u.id, e.target.value as UserRole)}
+                      className="h-7 px-2 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)] disabled:opacity-60"
+                    >
+                      {USER_ROLES.map((r) => (
+                        <option key={r} value={r}>
+                          {ROLE_LABELS[r]}
+                        </option>
+                      ))}
+                    </select>
+                  ),
+                },
+                {
+                  key: 'workspaces',
+                  header: 'Workspaces',
+                  render: (u) => (
+                    <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                      {u.workspaceIds.join(', ') || 'none'}
+                    </span>
+                  ),
+                },
+              ]}
+              emptyState={
+                <EmptyState title="No users registered" description="Users appear here after sign-in." />
+              }
+            />
+          </div>
+        ) : null}
+      </SectionPanel>
+
+      <SectionPanel
         title="Workspace Display Preferences"
         subtitle="Changes apply immediately and persist locally in your browser (localStorage)."
         bodyClassName="divide-y divide-[var(--border-subtle)] p-0"
@@ -227,8 +491,7 @@ export function SettingsAuditPage({
             <div className="text-xs font-medium text-[var(--status-nominal)]">Backend API (Local Express + SQLite)</div>
             <div className="text-sm font-semibold text-[var(--ink)]">Orchestration &amp; Audit Ledger</div>
             <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-              Runs locally with 19 SQLite tables, checksummed migrations, SSRF checks, async demo
-              jobs, and append-only audit triggers. External execution stays blocked until auth is configured.
+              Runs locally with {health ? `${health.database.tableCount} SQLite tables and ${health.database.migrationsApplied} checksummed migrations` : 'checksummed SQLite migrations'}, SSRF checks, RBAC/CSRF middleware, HMAC webhook verification, and append-only audit triggers. External execution stays blocked until auth is verified.
             </p>
           </div>
           <div className="p-5 space-y-1.5">

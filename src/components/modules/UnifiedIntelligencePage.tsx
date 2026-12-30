@@ -18,9 +18,11 @@ import type {
   NormalizedFinding,
   OperatingMode,
   PersistedIntelligenceSummary,
+  Phase2COperationsSummary,
   RiskSeverity,
   TargetRecord,
 } from '../../types/domain';
+import type { NavSectionId } from '../../types/navigation';
 import {
   getDefaultEnginesForMode,
   previewSuiteCoverage,
@@ -40,6 +42,7 @@ import { DataTable, type DataTableColumn } from '../ui/DataTable';
 import { EmptyState } from '../ui/EmptyState';
 import { SectionPanel } from '../ui/SectionPanel';
 import { SeverityText } from '../ui/StatusLabel';
+import { OperationsSummaryPanel } from './OperationsSummaryPanel';
 import { PersistedPostureSummary } from './PersistedPostureSummary';
 import { TargetSuiteControls } from './TargetSuiteControls';
 
@@ -50,6 +53,7 @@ export interface UnifiedIntelligencePageProps {
   onInspectFinding: (finding: NormalizedFinding) => void;
   onInspectFindingById?: (findingId: string) => void;
   onOpenRemediation?: () => void;
+  onNavigateSection?: (section: NavSectionId) => void;
   onOpenEngineWorkspace: (engineId: Exclude<EngineId, 'native'>) => void;
   onJobsSettled?: () => void;
 }
@@ -61,6 +65,7 @@ export function UnifiedIntelligencePage({
   onInspectFinding,
   onInspectFindingById,
   onOpenRemediation,
+  onNavigateSection,
   onOpenEngineWorkspace,
   onJobsSettled,
 }: UnifiedIntelligencePageProps) {
@@ -72,6 +77,7 @@ export function UnifiedIntelligencePage({
   const [persistedSummary, setPersistedSummary] = useState<PersistedIntelligenceSummary | null>(
     null,
   );
+  const [operationsSummary, setOperationsSummary] = useState<Phase2COperationsSummary | null>(null);
   const [loadingInitial, setLoadingInitial] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedTargetId, setSelectedTargetId] = useState('');
@@ -96,14 +102,16 @@ export function UnifiedIntelligencePage({
     setLoadingInitial(true);
     setLoadError(null);
     try {
-      const [healthRes, enginesRes, targetsRes, suitesRes, jobsRes, summaryRes] = await Promise.all([
-        apiClient.getHealth(),
-        apiClient.getEngines(),
-        apiClient.getTargets(),
-        apiClient.getSuites(),
-        apiClient.getJobs(),
-        apiClient.getIntelligenceSummary(),
-      ]);
+      const [healthRes, enginesRes, targetsRes, suitesRes, jobsRes, summaryRes, opsRes] =
+        await Promise.all([
+          apiClient.getHealth(),
+          apiClient.getEngines(),
+          apiClient.getTargets(),
+          apiClient.getSuites(),
+          apiClient.getJobs(),
+          apiClient.getIntelligenceSummary(),
+          apiClient.getOperationsSummary(),
+        ]);
       setHealth(healthRes);
       setEngineRegistry(enginesRes.engines);
       setTargets(targetsRes.targets);
@@ -118,6 +126,7 @@ export function UnifiedIntelligencePage({
       );
       setJobs(jobsRes.jobs);
       setPersistedSummary(summaryRes.summary);
+      setOperationsSummary(opsRes.summary);
     } catch (error) {
       setLoadError(
         error instanceof ApiError
@@ -643,6 +652,12 @@ export function UnifiedIntelligencePage({
             onInspectFindingById?.(id);
           }
         }}
+      />
+
+      <OperationsSummaryPanel
+        summary={operationsSummary}
+        loading={loadingInitial}
+        onNavigate={onNavigateSection}
       />
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">

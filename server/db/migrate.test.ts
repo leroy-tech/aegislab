@@ -7,20 +7,38 @@ import { listUserTables, openSqliteDatabase } from './client';
 import { runMigrations } from './migrate';
 import { seedDatabase } from './seed';
 
-test('SQLite migration creates exactly 19 relational tables and is idempotent', () => {
+test('SQLite migration creates exactly 26 relational tables and is idempotent', () => {
   const conn = openSqliteDatabase(':memory:');
   try {
     const first = runMigrations(conn.db);
-    assert.equal(first.appliedVersions.length, 3);
-    assert.equal(first.totalApplied, 3);
+    assert.equal(first.appliedVersions.length, 5);
+    assert.equal(first.totalApplied, 5);
 
     const tables = listUserTables(conn.db);
-    assert.equal(tables.length, 19, `Expected 19 tables, found ${tables.length}: ${tables.join(', ')}`);
+    assert.equal(tables.length, 26, `Expected 26 tables, found ${tables.length}: ${tables.join(', ')}`);
 
     // Re-running must be idempotent and verify existing checksums
     const second = runMigrations(conn.db);
     assert.equal(second.appliedVersions.length, 0);
-    assert.equal(second.checksumsVerified, 3);
+    assert.equal(second.checksumsVerified, 5);
+
+    // Verify Migration 005 adds governance_evidence_links.workspace_id and removes DEFAULT 'local-session'
+    const govCols = conn.db
+      .prepare('PRAGMA table_info(governance_evidence_links)')
+      .all() as Array<{ name: string }>;
+    assert.ok(govCols.some((c) => c.name === 'workspace_id'), 'Expected workspace_id on governance_evidence_links');
+
+    const scfLinkedBy = (
+      conn.db.prepare('PRAGMA table_info(sentinel_case_findings)').all() as Array<{ name: string; notnull: number; dflt_value: string | null }>
+    ).find((c) => c.name === 'linked_by');
+    assert.equal(scfLinkedBy?.notnull, 1);
+    assert.equal(scfLinkedBy?.dflt_value, null);
+
+    const rejLinkedBy = (
+      conn.db.prepare('PRAGMA table_info(research_experiment_jobs)').all() as Array<{ name: string; notnull: number; dflt_value: string | null }>
+    ).find((c) => c.name === 'linked_by');
+    assert.equal(rejLinkedBy?.notnull, 1);
+    assert.equal(rejLinkedBy?.dflt_value, null);
 
     // Seed twice to verify reproducibility
     seedDatabase(conn.db);

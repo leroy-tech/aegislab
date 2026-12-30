@@ -1,6 +1,8 @@
-import { ChevronRight, Menu, Moon, Sun } from 'lucide-react';
+import { ChevronRight, LogOut, Menu, Moon, Shield, Sun } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import { getNavItemById } from '../../data/navigation';
 import type { NavSectionId } from '../../types/navigation';
+import { ROLE_LABELS } from '../../utils/authPolicy';
 import { Button } from '../ui/Button';
 
 export interface TopBarProps {
@@ -19,6 +21,7 @@ export function TopBar({
   onInspectArchitecture,
 }: TopBarProps) {
   const current = getNavItemById(activeSection);
+  const { authStatus, logout } = useAuth();
 
   return (
     <header className="sticky top-0 z-30 h-14 bg-[var(--surface)]/95 backdrop-blur-sm border-b border-[var(--border)] px-4 sm:px-6 flex items-center justify-between gap-4">
@@ -45,6 +48,31 @@ export function TopBar({
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
+        {authStatus?.authenticated && authStatus.user ? (
+          <div className="hidden md:flex items-center gap-2 pr-2 border-r border-[var(--border)] text-xs">
+            <Shield className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" aria-hidden="true" />
+            <span className="text-[var(--ink)] font-medium whitespace-nowrap">
+              {ROLE_LABELS[authStatus.user.globalRole]}
+            </span>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="inline-flex items-center gap-1 text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer whitespace-nowrap"
+              title="Sign out"
+            >
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Sign out</span>
+            </button>
+          </div>
+        ) : (
+          <span
+            className="hidden md:inline-flex items-center gap-1.5 pr-2 border-r border-[var(--border)] text-xs text-[var(--ink-muted)] whitespace-nowrap"
+            title="Real OIDC authentication is not yet configured; running in local preview mode"
+          >
+            <Shield className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Local Preview</span>
+          </span>
+        )}
         <button
           type="button"
           onClick={onToggleTheme}

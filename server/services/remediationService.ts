@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
   EngineId,
@@ -17,28 +18,97 @@ import type {
 } from '../../src/types/domain';
 import { appendServerAuditLog } from './jobManager';
 
+export function appendFindingInvestigationNote(
+  db: DatabaseSync,
+  input: { findingId: string; author: string; note: string; workspaceId?: string | null },
+): FindingInvestigationNote {
+  const id = `FN-${randomUUID().slice(0, 8).toUpperCase()}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO finding_notes (id, finding_id, author, note, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+  ).run(id, input.findingId, input.author, input.note, now);
+
+  appendServerAuditLog(db, {
+    workspaceId: input.workspaceId ?? null,
+    actor: input.author,
+    action: 'finding_investigation_note',
+    resourceType: 'finding',
+    resourceId: input.findingId,
+    details: input.note,
+  });
+
+  return {
+    id,
+    findingId: input.findingId,
+    author: input.author,
+    note: input.note,
+    createdAt: now,
+  };
+}
+
 export function getFindingInvestigationNotes(
   db: DatabaseSync,
   findingId: string,
+  workspaceId?: string | null,
 ): FindingInvestigationNote[] {
-  const rows = db
+  const noteRows = db
     .prepare(
-      `SELECT id, resource_id, actor, details, created_at
-       FROM audit_logs
-       WHERE resource_type = 'finding'
-         AND resource_id = ?
-         AND action = 'finding_investigation_note'
+      `SELECT id, finding_id, author, note, created_at
+       FROM finding_notes
+       WHERE finding_id = ?
        ORDER BY created_at DESC`,
     )
     .all(findingId) as Array<Record<string, unknown>>;
 
-  return rows.map((row) => ({
+  const results: FindingInvestigationNote[] = noteRows.map((row) => ({
     id: String(row.id),
-    findingId: String(row.resource_id),
-    author: String(row.actor),
-    note: String(row.details),
+    findingId: String(row.finding_id),
+    author: String(row.author),
+    note: String(row.note),
     createdAt: String(row.created_at),
   }));
+
+  // Preserve read compatibility for any legacy audit-only entries not backfilled by ID.
+  const seenIds = new Set(results.map((r) => r.id));
+  const auditRows = (workspaceId
+    ? db
+        .prepare(
+          `SELECT id, resource_id, actor, details, created_at
+           FROM audit_logs
+           WHERE resource_type = 'finding'
+             AND resource_id = ?
+             AND action = 'finding_investigation_note'
+             AND workspace_id = ?
+           ORDER BY created_at DESC`,
+        )
+        .all(findingId, workspaceId)
+    : db
+        .prepare(
+          `SELECT id, resource_id, actor, details, created_at
+           FROM audit_logs
+           WHERE resource_type = 'finding'
+             AND resource_id = ?
+             AND action = 'finding_investigation_note'
+           ORDER BY created_at DESC`,
+        )
+        .all(findingId)) as Array<Record<string, unknown>>;
+
+  const seenFingerprints = new Set(
+    results.map((r) => `${r.author}|${r.note}|${r.createdAt.slice(0, 19)}`),
+  );
+
+  for (const row of auditRows) {
+    const id = String(row.id);
+    const author = String(row.actor);
+    const note = String(row.details);
+    const createdAt = String(row.created_at);
+    const fp = `${author}|${note}|${createdAt.slice(0, 19)}`;
+    if (seenIds.has(id) || seenFingerprints.has(fp)) continue;
+    results.push({ id, findingId: String(row.resource_id), author, note, createdAt });
+  }
+
+  return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 export function mapEnrichedFindingRow(
@@ -76,6 +146,7 @@ export function mapEnrichedFindingRow(
     jobId: String(row.job_id),
     engineId: String(row.engine_id) as EngineId,
     targetId: String(row.target_id),
+    workspaceId: row.workspace_id ? String(row.workspace_id) : undefined,
     targetName: row.target_name ? String(row.target_name) : null,
     targetKind: row.target_kind ? (String(row.target_kind) as TargetKind) : null,
     jobState: row.job_state ? (String(row.job_state) as JobState) : null,
@@ -114,16 +185,20 @@ export function mapEnrichedFindingRow(
   };
 
   if (options?.includeNotes) {
-    finding.investigationNotes = getFindingInvestigationNotes(db, id);
+    finding.investigationNotes = getFindingInvestigationNotes(db, id, finding.workspaceId);
   }
   if (options?.includeRemediations) {
-    finding.remediations = listRemediations(db, { findingId: id });
+    finding.remediations = listRemediations(db, {
+      findingId: id,
+      workspaceIds: finding.workspaceId ? [finding.workspaceId] : [],
+    });
   }
   return finding;
 }
 
 const FINDING_BASE_SELECT = `
   SELECT f.*,
+         COALESCE(j.workspace_id, t.workspace_id) AS workspace_id,
          t.name AS target_name,
          t.target_kind AS target_kind,
          j.state AS job_state,
@@ -155,11 +230,20 @@ export function listFindings(
     category?: string;
     engineId?: string;
     jobId?: string;
+    workspaceIds?: string[] | null;
   },
 ): NormalizedFinding[] {
   const clauses: string[] = [];
   const params: Array<string> = [];
 
+  if (Array.isArray(filters?.workspaceIds)) {
+    if (filters.workspaceIds.length === 0) {
+      return [];
+    }
+    const placeholders = filters.workspaceIds.map(() => '?').join(', ');
+    clauses.push(`COALESCE(j.workspace_id, t.workspace_id) IN (${placeholders})`);
+    params.push(...filters.workspaceIds);
+  }
   if (filters?.severity) {
     clauses.push('f.severity = ?');
     params.push(filters.severity);
@@ -208,33 +292,67 @@ export function listFindings(
 export function getRemediationRetestHistory(
   db: DatabaseSync,
   remediationId: string,
-  finding: { engineId: string; category: string; fingerprint: string },
+  finding: { engineId: string; category: string; fingerprint: string; workspaceId?: string | null },
 ): RemediationRetestLink[] {
-  const auditRows = db
-    .prepare(
-      `SELECT id, details, created_at
-       FROM audit_logs
-       WHERE resource_type = 'remediation_item'
-         AND resource_id = ?
-         AND action = 'remediation_retest_requested'
-       ORDER BY created_at DESC`,
-    )
-    .all(remediationId) as Array<{ id: string; details: string; created_at: string }>;
+  const auditRows = (finding.workspaceId
+    ? db
+        .prepare(
+          `SELECT id, details, created_at
+           FROM audit_logs
+           WHERE resource_type = 'remediation_item'
+             AND resource_id = ?
+             AND action = 'remediation_retest_requested'
+             AND workspace_id = ?
+           ORDER BY created_at DESC`,
+        )
+        .all(remediationId, finding.workspaceId)
+    : db
+        .prepare(
+          `SELECT id, details, created_at
+           FROM audit_logs
+           WHERE resource_type = 'remediation_item'
+             AND resource_id = ?
+             AND action = 'remediation_retest_requested'
+           ORDER BY created_at DESC`,
+        )
+        .all(remediationId)) as Array<{ id: string; details: string; created_at: string }>;
 
   const seenJobIds = new Set<string>();
   const links: RemediationRetestLink[] = [];
 
+  const candidateEntries: Array<{ auditId: string; jobId: string; createdAt: string }> = [];
+
+  // Prefer the relational remediation_items.retest_job_id foreign key when present.
+  const remRow = db
+    .prepare('SELECT retest_job_id, updated_at FROM remediation_items WHERE id = ?')
+    .get(remediationId) as { retest_job_id: string | null; updated_at: string } | undefined;
+  if (remRow?.retest_job_id) {
+    candidateEntries.push({
+      auditId: `fk:${remediationId}`,
+      jobId: remRow.retest_job_id,
+      createdAt: remRow.updated_at,
+    });
+  }
+
   for (const audit of auditRows) {
     const match = audit.details.match(/jobId=([^\s;,]+)/);
     const jobId = match ? match[1] : null;
+    if (jobId) {
+      candidateEntries.push({ auditId: audit.id, jobId, createdAt: audit.created_at });
+    }
+  }
+
+  for (const entry of candidateEntries) {
+    const { jobId } = entry;
     if (!jobId || seenJobIds.has(jobId)) continue;
     seenJobIds.add(jobId);
 
     const jobRow = db
-      .prepare('SELECT id, state, is_demo_execution, execution_mode, summary FROM assessment_jobs WHERE id = ?')
+      .prepare('SELECT id, workspace_id, state, is_demo_execution, execution_mode, summary FROM assessment_jobs WHERE id = ?')
       .get(jobId) as
       | {
           id: string;
+          workspace_id: string;
           state: JobState;
           is_demo_execution: number;
           execution_mode: ExecutionMode | null;
@@ -242,17 +360,19 @@ export function getRemediationRetestHistory(
         }
       | undefined;
 
-    if (!jobRow) {
+    if (!jobRow || (finding.workspaceId && jobRow.workspace_id !== finding.workspaceId)) {
       links.push({
-        auditId: audit.id,
+        auditId: entry.auditId,
         remediationId,
         jobId,
         jobState: 'unknown',
         executionMode: null,
         engineOutcome: null,
         verifiedLivePass: false,
-        summary: 'Referenced retest job record was not found.',
-        requestedAt: audit.created_at,
+        summary: jobRow
+          ? 'Referenced retest job does not belong to the finding workspace.'
+          : 'Referenced retest job record was not found.',
+        requestedAt: entry.createdAt,
       });
       continue;
     }
@@ -286,7 +406,7 @@ export function getRemediationRetestHistory(
       reproduced.count === 0;
 
     links.push({
-      auditId: audit.id,
+      auditId: entry.auditId,
       remediationId,
       jobId: jobRow.id,
       jobState: jobRow.state,
@@ -294,7 +414,7 @@ export function getRemediationRetestHistory(
       engineOutcome: runRow?.outcome ?? null,
       verifiedLivePass,
       summary: jobRow.summary,
-      requestedAt: audit.created_at,
+      requestedAt: entry.createdAt,
     });
   }
 
@@ -303,8 +423,16 @@ export function getRemediationRetestHistory(
 
 export function findingHasVerifiedLiveRetest(db: DatabaseSync, findingId: string): boolean {
   const finding = db
-    .prepare('SELECT engine_id, category, fingerprint FROM findings WHERE id = ?')
-    .get(findingId) as { engine_id: string; category: string; fingerprint: string } | undefined;
+    .prepare(
+      `SELECT f.engine_id, f.category, f.fingerprint, COALESCE(j.workspace_id, t.workspace_id) AS workspace_id
+       FROM findings f
+       LEFT JOIN assessment_jobs j ON j.id = f.job_id
+       LEFT JOIN targets t ON t.id = f.target_id
+       WHERE f.id = ?`,
+    )
+    .get(findingId) as
+    | { engine_id: string; category: string; fingerprint: string; workspace_id: string | null }
+    | undefined;
   if (!finding) return false;
 
   const remRows = db
@@ -316,6 +444,7 @@ export function findingHasVerifiedLiveRetest(db: DatabaseSync, findingId: string
       engineId: finding.engine_id,
       category: finding.category,
       fingerprint: finding.fingerprint,
+      workspaceId: finding.workspace_id,
     });
     if (history.some((entry) => entry.verifiedLivePass)) {
       return true;
@@ -327,13 +456,15 @@ export function findingHasVerifiedLiveRetest(db: DatabaseSync, findingId: string
 export function remediationHasVerifiedLiveRetest(db: DatabaseSync, remediationId: string): boolean {
   const row = db
     .prepare(
-      `SELECT r.id, f.engine_id, f.category, f.fingerprint
+      `SELECT r.id, f.engine_id, f.category, f.fingerprint, COALESCE(j.workspace_id, t.workspace_id) AS workspace_id
        FROM remediation_items r
        JOIN findings f ON f.id = r.finding_id
+       LEFT JOIN assessment_jobs j ON j.id = f.job_id
+       LEFT JOIN targets t ON t.id = f.target_id
        WHERE r.id = ?`,
     )
     .get(remediationId) as
-    | { id: string; engine_id: string; category: string; fingerprint: string }
+    | { id: string; engine_id: string; category: string; fingerprint: string; workspace_id: string | null }
     | undefined;
   if (!row) return false;
 
@@ -341,6 +472,7 @@ export function remediationHasVerifiedLiveRetest(db: DatabaseSync, remediationId
     engineId: row.engine_id,
     category: row.category,
     fingerprint: row.fingerprint,
+    workspaceId: row.workspace_id,
   });
   return history.some((entry) => entry.verifiedLivePass);
 }
@@ -355,10 +487,12 @@ const REMEDIATION_BASE_SELECT = `
          f.fingerprint AS finding_fingerprint,
          f.provenance AS finding_provenance,
          f.target_id AS target_id,
+         COALESCE(j.workspace_id, t.workspace_id) AS workspace_id,
          t.name AS target_name,
          t.target_kind AS target_kind
   FROM remediation_items r
   JOIN findings f ON f.id = r.finding_id
+  LEFT JOIN assessment_jobs j ON j.id = f.job_id
   LEFT JOIN targets t ON t.id = f.target_id
 `;
 
@@ -368,10 +502,12 @@ function mapRemediationRow(
   options?: { includeDetails?: boolean },
 ): RemediationItemRecord {
   const id = String(row.id);
+  const workspaceId = row.workspace_id ? String(row.workspace_id) : undefined;
   const retestHistory = getRemediationRetestHistory(db, id, {
     engineId: String(row.finding_engine_id),
     category: String(row.finding_category),
     fingerprint: String(row.finding_fingerprint),
+    workspaceId: workspaceId ?? null,
   });
 
   const item: RemediationItemRecord = {
@@ -382,6 +518,7 @@ function mapRemediationRow(
     status: String(row.status) as RemediationStatus,
     dueDate: row.due_date ? String(row.due_date) : null,
     mitigationNotes: String(row.mitigation_notes),
+    retestJobId: row.retest_job_id ? String(row.retest_job_id) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     findingTitle: String(row.finding_title),
@@ -391,6 +528,7 @@ function mapRemediationRow(
     findingEngineId: String(row.finding_engine_id) as EngineId,
     findingProvenance: String(row.finding_provenance) as RemediationItemRecord['findingProvenance'],
     targetId: row.target_id ? String(row.target_id) : undefined,
+    workspaceId: row.workspace_id ? String(row.workspace_id) : undefined,
     targetName: row.target_name ? String(row.target_name) : undefined,
     targetKind: row.target_kind ? (String(row.target_kind) as TargetKind) : undefined,
     latestRetest: retestHistory[0] ?? null,
@@ -402,14 +540,23 @@ function mapRemediationRow(
     item.finding =
       getFindingById(db, item.findingId, { includeNotes: true, includeRemediations: false }) ??
       undefined;
-    const auditRows = db
-      .prepare(
-        `SELECT id, actor, action, details, created_at
-         FROM audit_logs
-         WHERE resource_type = 'remediation_item' AND resource_id = ?
-         ORDER BY created_at DESC`,
-      )
-      .all(id) as Array<Record<string, unknown>>;
+    const auditRows = (workspaceId
+      ? db
+          .prepare(
+            `SELECT id, actor, action, details, created_at
+             FROM audit_logs
+             WHERE resource_type = 'remediation_item' AND resource_id = ? AND workspace_id = ?
+             ORDER BY created_at DESC`,
+          )
+          .all(id, workspaceId)
+      : db
+          .prepare(
+            `SELECT id, actor, action, details, created_at
+             FROM audit_logs
+             WHERE resource_type = 'remediation_item' AND resource_id = ?
+             ORDER BY created_at DESC`,
+          )
+          .all(id)) as Array<Record<string, unknown>>;
     item.auditEvents = auditRows.map((a) => ({
       id: String(a.id),
       timestamp: String(a.created_at),
@@ -424,11 +571,26 @@ function mapRemediationRow(
 
 export function listRemediations(
   db: DatabaseSync,
-  filters?: { status?: string; priority?: string; findingId?: string; owner?: string; q?: string },
+  filters?: {
+    status?: string;
+    priority?: string;
+    findingId?: string;
+    owner?: string;
+    q?: string;
+    workspaceIds?: string[] | null;
+  },
 ): RemediationItemRecord[] {
   const clauses: string[] = [];
   const params: string[] = [];
 
+  if (Array.isArray(filters?.workspaceIds)) {
+    if (filters.workspaceIds.length === 0) {
+      return [];
+    }
+    const placeholders = filters.workspaceIds.map(() => '?').join(', ');
+    clauses.push(`COALESCE(j.workspace_id, t.workspace_id) IN (${placeholders})`);
+    params.push(...filters.workspaceIds);
+  }
   if (filters?.status) {
     clauses.push('r.status = ?');
     params.push(filters.status);
@@ -479,9 +641,44 @@ export function recordRemediationRetestAudit(
   remediationId: string,
   jobId: string,
   summaryNote: string,
+  actor = 'unauthenticated-local-preview',
+  workspaceId: string | null = null,
 ): void {
+  const remRow = db
+    .prepare(
+      `SELECT r.id, COALESCE(j.workspace_id, t.workspace_id) AS finding_workspace_id
+       FROM remediation_items r
+       JOIN findings f ON f.id = r.finding_id
+       LEFT JOIN assessment_jobs j ON j.id = f.job_id
+       LEFT JOIN targets t ON t.id = f.target_id
+       WHERE r.id = ?`,
+    )
+    .get(remediationId) as { id: string; finding_workspace_id: string | null } | undefined;
+  if (!remRow) {
+    throw new Error(`REMEDIATION_NOT_FOUND:${remediationId}`);
+  }
+  const jobRow = db
+    .prepare('SELECT id, workspace_id FROM assessment_jobs WHERE id = ?')
+    .get(jobId) as { id: string; workspace_id: string } | undefined;
+  if (!jobRow) {
+    throw new Error(`JOB_NOT_FOUND:${jobId}`);
+  }
+  if (!remRow.finding_workspace_id || jobRow.workspace_id !== remRow.finding_workspace_id) {
+    throw new Error(`WORKSPACE_FORBIDDEN:retest job "${jobId}" does not match remediation finding workspace.`);
+  }
+  if (workspaceId && workspaceId !== remRow.finding_workspace_id) {
+    throw new Error(`WORKSPACE_FORBIDDEN:provided workspaceId "${workspaceId}" does not match finding workspace.`);
+  }
+
+  const now = new Date().toISOString();
+  db.prepare('UPDATE remediation_items SET retest_job_id = ?, updated_at = ? WHERE id = ?').run(
+    jobId,
+    now,
+    remediationId,
+  );
   appendServerAuditLog(db, {
-    actor: 'local-session',
+    workspaceId: remRow.finding_workspace_id,
+    actor,
     action: 'remediation_retest_requested',
     resourceType: 'remediation_item',
     resourceId: remediationId,

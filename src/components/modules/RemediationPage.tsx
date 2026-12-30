@@ -130,7 +130,7 @@ export function RemediationPage({
     let awaitingRetest = 0;
     let verifiedClosed = 0;
     for (const item of remediations) {
-      if (item.status === 'open') open += 1;
+      if (item.status === 'open' || item.status === 'reopened') open += 1;
       else if (item.status === 'in_progress') inProgress += 1;
       else if (item.status === 'awaiting_retest') awaitingRetest += 1;
       else if (item.status === 'verified_closed') verifiedClosed += 1;
@@ -556,6 +556,7 @@ export function RemediationPage({
             <option value="open">Open</option>
             <option value="in_progress">In Progress</option>
             <option value="awaiting_retest">Awaiting Retest</option>
+            <option value="reopened">Reopened</option>
             <option value="verified_closed">Verified Closed</option>
           </select>
           <select
@@ -655,7 +656,9 @@ export function RemediationPage({
                     <span>Start Work</span>
                   </Button>
                 ) : null}
-                {selectedDetail.status === 'open' || selectedDetail.status === 'in_progress' ? (
+                {selectedDetail.status === 'open' ||
+                selectedDetail.status === 'in_progress' ||
+                selectedDetail.status === 'reopened' ? (
                   <Button
                     variant="secondary"
                     size="sm"
@@ -709,6 +712,12 @@ export function RemediationPage({
                     <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>Reopen</span>
                   </Button>
+                </div>
+              ) : null}
+
+              {selectedDetail.retestJobId ? (
+                <div className="pt-2 border-t border-[var(--border-subtle)] text-[11px] text-[var(--ink-muted)] font-mono">
+                  Linked Retest Job: {selectedDetail.retestJobId}
                 </div>
               ) : null}
 

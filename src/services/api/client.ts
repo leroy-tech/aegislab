@@ -1,5 +1,6 @@
 import type {
   AssessmentJobRecord,
+  AssessmentRegressionComparison,
   AssessmentSuiteRecord,
   AuthStatusResponse,
   AuthUser,
@@ -13,6 +14,10 @@ import type {
   FindingInvestigationNote,
   GovernanceControlRecord,
   GovernanceStatus,
+  NativeCatalogResponse,
+  NativeCategoryId,
+  NativeJobResultsResponse,
+  NativeReportFormat,
   NormalizedFinding,
   OperatingMode,
   PersistedIntelligenceSummary,
@@ -204,6 +209,8 @@ export const apiClient = {
     selectedEngines: string[];
     categories: string[];
     moduleId: string;
+    nativeCategories?: NativeCategoryId[];
+    testCaseIds?: string[];
   }) =>
     requestJson<{ job: AssessmentJobRecord }>('/api/jobs', {
       method: 'POST',
@@ -213,6 +220,47 @@ export const apiClient = {
     requestJson<{ job: AssessmentJobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
       method: 'POST',
     }),
+  getNativeCatalog: () => requestJson<NativeCatalogResponse>('/api/native/catalog'),
+  getJobResults: (jobId: string) =>
+    requestJson<NativeJobResultsResponse>(`/api/jobs/${encodeURIComponent(jobId)}/results`),
+  compareJobs: (
+    candidateJobId: string,
+    baselineJobId: string,
+    mode?: import('../../types/domain').AssessmentComparisonMode,
+  ) =>
+    requestJson<{ comparison: AssessmentRegressionComparison }>(
+      `/api/jobs/${encodeURIComponent(candidateJobId)}/compare?baselineJobId=${encodeURIComponent(baselineJobId)}${mode ? `&mode=${encodeURIComponent(mode)}` : ''}`,
+    ),
+  retestJob: (
+    jobId: string,
+    payload: {
+      targetId?: string;
+      testCaseIds?: string[];
+      nativeCategories?: NativeCategoryId[];
+    } = {},
+  ) =>
+    requestJson<{
+      job: AssessmentJobRecord;
+      baselineJobId: string;
+      comparisonMode: import('../../types/domain').AssessmentComparisonMode;
+      targetId: string;
+    }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/retest`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  fetchJobReportText: async (jobId: string, format: NativeReportFormat): Promise<string> => {
+    const response = await fetch(
+      `/api/jobs/${encodeURIComponent(jobId)}/report?format=${encodeURIComponent(format)}`,
+      { credentials: 'same-origin' },
+    );
+    if (!response.ok) {
+      throw new ApiError(response.status, `Failed to export ${format} report (HTTP ${response.status}).`);
+    }
+    return response.text();
+  },
   getFindings: (filters?: {
     q?: string;
     severity?: string;

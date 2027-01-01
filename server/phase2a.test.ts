@@ -58,8 +58,8 @@ describe('Phase 2A workspace, suite, and target API foundation', () => {
       database: { tableCount: number; migrationsApplied: number };
       auth: { configured: boolean; externalAssessmentsPermitted: boolean };
     };
-    assert.equal(body.database.tableCount, 26);
-    assert.equal(body.database.migrationsApplied, 5);
+    assert.equal(body.database.tableCount, 27);
+    assert.equal(body.database.migrationsApplied, 9);
     assert.equal(body.auth.configured, false);
     assert.equal(body.auth.externalAssessmentsPermitted, false);
   });

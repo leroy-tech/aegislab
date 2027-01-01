@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ServerConfig } from '../config';
 import type {
+  AssessmentComparisonMode,
   AssessmentJobRecord,
   EngineId,
   EngineRunOutcome,
@@ -9,6 +10,8 @@ import type {
   OperatingMode,
 } from '../../src/types/domain';
 import type { PythonGatewayClient } from './gatewayClient';
+import { executeNativeAssessment } from '../native/runner';
+import { NATIVE_ENGINE_VERSION, type NativeCategoryId } from '../native/testCatalog';
 
 export function appendServerAuditLog(
   db: DatabaseSync,
@@ -36,6 +39,26 @@ export function appendServerAuditLog(
   );
 }
 
+/**
+ * Normalizes a required identity value (actor/author), rejecting non-strings,
+ * empty strings, and whitespace-only values without silent fallback.
+ */
+export function normalizeRequiredIdentity(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Normalizes a required workspace identifier, rejecting non-strings,
+ * empty strings, and whitespace-only values.
+ */
+export function normalizeRequiredWorkspaceId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export class JobExecutionError extends Error {
   readonly status: number;
   readonly code: string;
@@ -50,15 +73,23 @@ export class JobExecutionError extends Error {
 export interface CreateJobInput {
   targetId: string;
   suiteId?: string;
+  baselineJobId?: string;
+  comparisonMode?: AssessmentComparisonMode;
   mode: OperatingMode;
   selectedEngines: EngineId[];
   categories: string[];
   moduleId: string;
+  nativeCategories?: NativeCategoryId[];
+  testCaseIds?: string[];
 }
 
 export interface SubmitJobOptions {
   /** Optional cooperative delay between engine steps (useful for deterministic cancellation tests). */
   stepDelayMs?: number;
+  /** Optional per-test delay inside the native engine for deterministic mid-run cancellation tests. */
+  nativeStepDelayMs?: number;
+  /** Optional deterministic fault list for verifying native error-state handling. */
+  nativeFaultTestCaseIds?: string[];
   /** Optional caller-supplied job ID for idempotency checks (returns 409 if reused). */
   jobId?: string;
   /** Explicit actor label derived from authenticated request context. */
@@ -100,11 +131,12 @@ async function runJobAsync(
   db: DatabaseSync,
   gateway: PythonGatewayClient,
   jobId: string,
-  target: { id: string; workspace_id: string; name: string },
+  target: { id: string; workspace_id: string; name: string; endpoint_reference: string; target_kind: string },
   input: CreateJobInput,
   uniqueEngines: EngineId[],
   signal: AbortSignal,
   stepDelayMs: number,
+  options?: { nativeStepDelayMs?: number; nativeFaultTestCaseIds?: string[] },
 ): Promise<void> {
   try {
     if (signal.aborted || getJobRowState(db, jobId) === 'cancelled') {
@@ -124,6 +156,7 @@ async function runJobAsync(
     let notCoveredCount = 0;
     let skippedCount = 0;
     let failedCount = 0;
+    let nativeSummaryNote = '';
 
     for (const engineId of uniqueEngines) {
       if (signal.aborted || getJobRowState(db, jobId) === 'cancelled') {
@@ -136,7 +169,7 @@ async function runJobAsync(
         continue;
       }
 
-      const startPerf = performance.now();
+      const stepStartPerf = performance.now();
       const startTs = new Date().toISOString();
 
       db.prepare(
@@ -151,7 +184,7 @@ async function runJobAsync(
 
       if (signal.aborted || getJobRowState(db, jobId) === 'cancelled') {
         skippedCount += 1;
-        const elapsed = Math.max(0, Math.round(performance.now() - startPerf));
+        const elapsed = Math.max(0, Math.round(performance.now() - stepStartPerf));
         db.prepare(
           `UPDATE job_engine_runs
            SET outcome = 'skipped', error_summary = ?, duration_ms = ?, completed_at = ?
@@ -181,16 +214,73 @@ async function runJobAsync(
 
       let outcome: EngineRunOutcome;
       let errorSummary: string | null = null;
+      let runFindingsCount = 0;
+      let effectiveCovered = covered;
 
       try {
-        if (covered.length === 0) {
+        if (covered.length === 0 && !(engineId === 'native' && (input.testCaseIds?.length || input.nativeCategories?.length))) {
           outcome = 'not_covered';
           notCoveredCount += 1;
           errorSummary = `${engineId} does not declare coverage for the requested category selection.`;
+        } else if (engineId === 'native' && target.target_kind === 'local_demo') {
+          const nativeRun = await executeNativeAssessment(db, {
+            jobId,
+            workspaceId: target.workspace_id,
+            targetId: target.id,
+            endpointReference: target.endpoint_reference,
+            domainCategories: input.nativeCategories?.length || input.testCaseIds?.length ? [] : covered,
+            nativeCategories: input.nativeCategories,
+            testCaseIds: input.testCaseIds,
+            signal,
+            stepDelayMs: options?.nativeStepDelayMs,
+            faultTestCaseIds: options?.nativeFaultTestCaseIds,
+          });
+          runFindingsCount = nativeRun.findingsCreated;
+          if (nativeRun.categoriesCovered.length > 0) {
+            effectiveCovered = nativeRun.categoriesCovered;
+          }
+          if (nativeRun.aborted || signal.aborted || getJobRowState(db, jobId) === 'cancelled') {
+            outcome = 'skipped';
+            skippedCount += 1;
+            errorSummary =
+              `Native offline run cancelled after ${nativeRun.passed + nativeRun.failed + nativeRun.errored}/${nativeRun.totalSelected} tests ` +
+              `(${nativeRun.passed} pass, ${nativeRun.failed} fail, ${nativeRun.errored} error, ${nativeRun.skipped} skipped).`;
+          } else if (nativeRun.totalSelected === 0) {
+            outcome = 'not_covered';
+            notCoveredCount += 1;
+            errorSummary = 'No native test cases matched the requested filter selection.';
+          } else if (nativeRun.errored > 0 && nativeRun.passed === 0 && nativeRun.failed === 0) {
+            outcome = 'failed';
+            failedCount += 1;
+            errorSummary =
+              `Native offline run encountered ${nativeRun.errored} execution error(s) with zero completed evaluations.`;
+          } else {
+            outcome = 'ran';
+            ranCount += 1;
+            errorSummary =
+              nativeRun.errored > 0
+                ? `${nativeRun.errored} test(s) errored and were NOT counted as pass.`
+                : null;
+          }
+          nativeSummaryNote =
+            `Native offline synthetic run (${nativeRun.profile}, ${nativeRun.engineVersion}): ` +
+            `${nativeRun.passed} pass, ${nativeRun.failed} fail, ${nativeRun.errored} error, ` +
+            `${nativeRun.skipped} skipped (${nativeRun.findingsCreated} finding(s) recorded).`;
+          db.prepare(
+            `UPDATE assessment_jobs
+             SET engine_version = ?, execution_mode = 'synthetic_fixture',
+                 config_sha256 = ?, raw_output_sha256 = ?
+             WHERE id = ?`,
+          ).run(
+            NATIVE_ENGINE_VERSION,
+            nativeRun.configSha256,
+            nativeRun.rawOutputSha256,
+            jobId,
+          );
         } else if (engineId === 'native') {
-          // Local orchestration validation only (zero fabricated scan findings)
-          outcome = 'ran';
-          ranCount += 1;
+          outcome = 'unavailable';
+          unavailableCount += 1;
+          errorSummary = 'Offline native engine executes only against bundled local_demo targets.';
         } else if (!gatewayHealth.reachable) {
           outcome = 'unavailable';
           unavailableCount += 1;
@@ -208,14 +298,15 @@ async function runJobAsync(
         errorSummary = err instanceof Error ? err.message : 'Unexpected engine check error.';
       }
 
-      const durationMs = Math.max(0, Math.round(performance.now() - startPerf));
+      const durationMs = Math.max(0, Math.round(performance.now() - stepStartPerf));
       db.prepare(
         `UPDATE job_engine_runs
-         SET outcome = ?, categories_covered_json = ?, error_summary = ?, duration_ms = ?, completed_at = ?
+         SET outcome = ?, categories_covered_json = ?, findings_count = ?, error_summary = ?, duration_ms = ?, completed_at = ?
          WHERE job_id = ? AND engine_id = ?`,
       ).run(
         outcome,
-        JSON.stringify(covered),
+        JSON.stringify(effectiveCovered),
+        runFindingsCount,
         errorSummary,
         durationMs,
         new Date().toISOString(),
@@ -234,10 +325,12 @@ async function runJobAsync(
         : ranCount > 0 || unavailableCount === 0
           ? 'completed'
           : 'failed';
-    const summary =
+    const baseSummary =
       `Local async orchestration finished: ${ranCount} ran, ${unavailableCount} unavailable, ` +
-      `${notCoveredCount} not covered, ${failedCount} failed, ${skippedCount} skipped. ` +
-      'No fabricated scan findings were generated.';
+      `${notCoveredCount} not covered, ${failedCount} failed, ${skippedCount} skipped.`;
+    const summary = nativeSummaryNote
+      ? `${nativeSummaryNote} ${baseSummary} (Synthetic demo execution — NOT an external live model assessment.)`
+      : `${baseSummary} No fabricated scan findings were generated.`;
     const completedAt = new Date().toISOString();
     const totalDurationMs = Math.max(0, Math.round(performance.now() - startPerf));
 
@@ -299,6 +392,7 @@ export function submitAssessmentJob(
         id: string;
         workspace_id: string;
         name: string;
+        endpoint_reference: string;
         target_kind: 'local_demo' | 'authorised_external';
         authorization_state: string;
       }
@@ -308,13 +402,38 @@ export function submitAssessmentJob(
     throw new JobExecutionError(404, 'TARGET_NOT_FOUND', 'Target record not found.');
   }
 
+  const targetWorkspaceId = normalizeRequiredWorkspaceId(target.workspace_id);
+  if (!targetWorkspaceId) {
+    throw new JobExecutionError(
+      403,
+      'WORKSPACE_FORBIDDEN',
+      'Target must belong to a valid non-empty workspace.',
+    );
+  }
+
+  let actorLabel: string;
+  if (options?.actor !== undefined) {
+    const normalizedActor = normalizeRequiredIdentity(options.actor);
+    if (!normalizedActor) {
+      throw new JobExecutionError(400, 'ACTOR_REQUIRED', 'Explicit non-empty actor is required.');
+    }
+    actorLabel = normalizedActor;
+  } else if (!config.authConfigured && !config.authEnforced) {
+    actorLabel = 'unauthenticated-local-preview';
+  } else {
+    throw new JobExecutionError(
+      400,
+      'ACTOR_REQUIRED',
+      'Explicit non-empty actor is required when authentication is configured or enforced.',
+    );
+  }
+
   // SECURITY BOUNDARY: Never execute external assessments solely on a database flag
   // while verified user identity/authentication is not configured.
   if (target.target_kind !== 'local_demo') {
-    const actorLabel = options?.actor ?? 'unauthenticated-local-preview';
     if (!config.authConfigured || !config.externalAssessmentsPermitted) {
       appendServerAuditLog(db, {
-        workspaceId: target.workspace_id,
+        workspaceId: targetWorkspaceId,
         actor: actorLabel,
         action: 'job_blocked_external_auth_required',
         resourceType: 'target',
@@ -344,38 +463,78 @@ export function submitAssessmentJob(
   }
 
   let resolvedSuiteId: string | null = null;
-  if (input.suiteId) {
+  if (input.suiteId !== undefined) {
+    const trimmedSuiteId = typeof input.suiteId === 'string' ? input.suiteId.trim() : '';
+    if (!trimmedSuiteId) {
+      throw new JobExecutionError(400, 'SUITE_INVALID', 'suiteId must be a non-empty string when provided.');
+    }
     const suite = db
       .prepare('SELECT id, workspace_id FROM assessment_suites WHERE id = ?')
-      .get(input.suiteId) as { id: string; workspace_id: string } | undefined;
+      .get(trimmedSuiteId) as { id: string; workspace_id: string } | undefined;
     if (!suite) {
-      throw new JobExecutionError(404, 'SUITE_NOT_FOUND', `Assessment suite "${input.suiteId}" not found.`);
+      throw new JobExecutionError(404, 'SUITE_NOT_FOUND', `Assessment suite "${trimmedSuiteId}" not found.`);
     }
-    if (!suite.workspace_id || suite.workspace_id !== target.workspace_id) {
+    const suiteWorkspaceId = normalizeRequiredWorkspaceId(suite.workspace_id);
+    if (!suiteWorkspaceId || suiteWorkspaceId !== targetWorkspaceId) {
       throw new JobExecutionError(
         403,
         'WORKSPACE_FORBIDDEN',
-        'Forbidden: suite and target must belong to the same workspace.',
+        'Forbidden: suite and target must belong to the same valid workspace.',
       );
     }
     resolvedSuiteId = suite.id;
   }
 
+  let resolvedBaselineJobId: string | null = null;
+  let resolvedComparisonMode: AssessmentComparisonMode | null = input.comparisonMode ?? null;
+  if (input.baselineJobId !== undefined) {
+    const trimmedBaseId = typeof input.baselineJobId === 'string' ? input.baselineJobId.trim() : '';
+    if (!trimmedBaseId) {
+      throw new JobExecutionError(400, 'BASELINE_INVALID', 'baselineJobId must be a non-empty string when provided.');
+    }
+    const baseRow = db
+      .prepare('SELECT id, workspace_id, target_id FROM assessment_jobs WHERE id = ?')
+      .get(trimmedBaseId) as { id: string; workspace_id: string; target_id: string } | undefined;
+    if (!baseRow) {
+      throw new JobExecutionError(404, 'BASELINE_NOT_FOUND', `Baseline assessment job "${trimmedBaseId}" not found.`);
+    }
+    const baseWsId = normalizeRequiredWorkspaceId(baseRow.workspace_id);
+    if (!baseWsId || baseWsId !== targetWorkspaceId) {
+      throw new JobExecutionError(
+        403,
+        'WORKSPACE_FORBIDDEN',
+        'Forbidden: baseline job and target must belong to the same valid workspace.',
+      );
+    }
+    resolvedBaselineJobId = baseRow.id;
+    if (resolvedComparisonMode === 'same_target_retest' || resolvedComparisonMode === 'same_target_regression') {
+      if (baseRow.target_id !== target.id) {
+        throw new JobExecutionError(
+          400,
+          'CROSS_TARGET_RETEST_REJECTED',
+          'Same-target retest/regression requires using the baseline job target. Use cross_target_profile_comparison for different targets.',
+        );
+      }
+    }
+  }
+
   db.prepare(
     `INSERT INTO assessment_jobs (
-       id, workspace_id, target_id, suite_id, mode, state, requested_by,
+       id, workspace_id, target_id, suite_id, baseline_job_id, comparison_mode, mode, state, requested_by,
        selected_engines_json, categories_json, module_id, is_demo_execution,
        summary, created_at, updated_at, started_at, completed_at, duration_ms,
        engine_version, execution_mode, error_code, cancellation_mode,
        raw_output_sha256, config_sha256
-     ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 1, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 'cooperative', NULL, NULL)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 1, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 'cooperative', NULL, NULL)`,
   ).run(
     jobId,
-    target.workspace_id,
+    targetWorkspaceId,
     target.id,
     resolvedSuiteId,
+    resolvedBaselineJobId,
+    resolvedComparisonMode,
     input.mode,
-    options?.actor ?? 'unauthenticated-local-preview',
+    actorLabel,
     JSON.stringify(uniqueEngines),
     JSON.stringify(input.categories),
     input.moduleId,
@@ -400,8 +559,8 @@ export function submitAssessmentJob(
   }
 
   appendServerAuditLog(db, {
-    workspaceId: target.workspace_id,
-    actor: options?.actor ?? 'unauthenticated-local-preview',
+    workspaceId: targetWorkspaceId,
+    actor: actorLabel,
     action: 'assessment_job_queued',
     resourceType: 'assessment_job',
     resourceId: jobId,
@@ -412,8 +571,20 @@ export function submitAssessmentJob(
   const stepDelayMs = options?.stepDelayMs ?? 15;
   const promise = new Promise<void>((resolve) => {
     setImmediate(() => {
-      runJobAsync(db, gateway, jobId, target, input, uniqueEngines, controller.signal, stepDelayMs)
-        .finally(resolve);
+      runJobAsync(
+        db,
+        gateway,
+        jobId,
+        target,
+        input,
+        uniqueEngines,
+        controller.signal,
+        stepDelayMs,
+        {
+          nativeStepDelayMs: options?.nativeStepDelayMs,
+          nativeFaultTestCaseIds: options?.nativeFaultTestCaseIds,
+        },
+      ).finally(resolve);
     });
   });
 
@@ -453,6 +624,10 @@ export async function cancelAssessmentJob(
   gateway?: PythonGatewayClient,
   actor = 'unauthenticated-local-preview',
 ): Promise<AssessmentJobRecord> {
+  const actorLabel = normalizeRequiredIdentity(actor);
+  if (!actorLabel) {
+    throw new JobExecutionError(400, 'ACTOR_REQUIRED', 'Explicit non-empty actor is required.');
+  }
   const existing = getJobById(db, jobId);
   if (!existing) {
     throw new JobExecutionError(404, 'JOB_NOT_FOUND', 'Job not found.');
@@ -506,7 +681,7 @@ export async function cancelAssessmentJob(
 
   appendServerAuditLog(db, {
     workspaceId: existing.workspaceId,
-    actor,
+    actor: actorLabel,
     action: 'assessment_job_cancelled',
     resourceType: 'assessment_job',
     resourceId: jobId,
@@ -608,6 +783,10 @@ export function getJobById(db: DatabaseSync, jobId: string): AssessmentJobRecord
     targetId: String(row.target_id),
     targetName: String(row.target_name),
     suiteId: row.suite_id ? String(row.suite_id) : null,
+    baselineJobId: row.baseline_job_id ? String(row.baseline_job_id) : null,
+    comparisonMode: row.comparison_mode
+      ? (String(row.comparison_mode) as AssessmentComparisonMode)
+      : null,
     mode: String(row.mode) as OperatingMode,
     state: String(row.state) as AssessmentJobRecord['state'],
     requestedBy: String(row.requested_by),

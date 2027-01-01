@@ -29,6 +29,10 @@ import {
   summarizeTargetReadiness,
 } from '../../utils/assessmentConfig';
 import {
+  formatFindingProvenanceLabel,
+  isSyntheticFinding,
+} from '../../utils/provenance';
+import {
   filterFindings,
   FINDING_STATUSES,
   FINDING_STATUS_LABELS,
@@ -42,6 +46,7 @@ import { DataTable, type DataTableColumn } from '../ui/DataTable';
 import { EmptyState } from '../ui/EmptyState';
 import { SectionPanel } from '../ui/SectionPanel';
 import { SeverityText } from '../ui/StatusLabel';
+import { NativeAssessmentPanel } from './NativeAssessmentPanel';
 import { OperationsSummaryPanel } from './OperationsSummaryPanel';
 import { PersistedPostureSummary } from './PersistedPostureSummary';
 import { TargetSuiteControls } from './TargetSuiteControls';
@@ -362,12 +367,14 @@ export function UnifiedIntelligencePage({
       header: 'Origin',
       align: 'right',
       render: (row) => (
-        <span className="text-xs text-[var(--ink-muted)] whitespace-nowrap">
-          {row.provenance === 'demonstration'
-            ? 'Demo sample'
-            : row.provenance === 'engine_verified'
-              ? 'Engine verified'
-              : 'Persisted'}
+        <span
+          className={`text-xs whitespace-nowrap ${
+            isSyntheticFinding(row)
+              ? 'text-amber-300 font-medium'
+              : 'text-[var(--ink-muted)]'
+          }`}
+        >
+          {formatFindingProvenanceLabel(row)}
         </span>
       ),
     },
@@ -639,6 +646,22 @@ export function UnifiedIntelligencePage({
           ) : null}
         </div>
       </SectionPanel>
+
+      <NativeAssessmentPanel
+        targets={targets}
+        selectedTargetId={selectedTargetId}
+        onSelectTargetId={setSelectedTargetId}
+        jobs={jobs}
+        onJobCreated={(job) => setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)])}
+        onInspectFindingById={(id) => {
+          const matched = findings.find((f) => f.id === id);
+          if (matched) {
+            onInspectFinding(matched);
+          } else {
+            onInspectFindingById?.(id);
+          }
+        }}
+      />
 
       <PersistedPostureSummary
         summary={persistedSummary}

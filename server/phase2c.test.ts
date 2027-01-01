@@ -88,8 +88,8 @@ describe('Phase 2C Sentinel, Research, CI/CD, and Governance workflows', () => {
   it('preserves Phase 1/2 security boundaries, 26 tables, and 5 migrations', async () => {
     const { status, json } = await api('/api/health');
     assert.equal(status, 200);
-    assert.equal(json.database.tableCount, 26);
-    assert.equal(json.database.migrationsApplied, 5);
+    assert.equal(json.database.tableCount, 27);
+    assert.equal(json.database.migrationsApplied, 9);
     assert.equal(json.auth.configured, false);
     assert.equal(json.auth.externalAssessmentsPermitted, false);
   });

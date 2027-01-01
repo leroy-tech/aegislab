@@ -99,6 +99,92 @@ export function parseTrustProxySetting(raw: string | undefined): TrustProxyConfi
   return parseTrustProxyConfig(raw).value;
 }
 
+export interface DevAllowedWorkspacesParseResult {
+  workspaceIds: string[];
+  invalidReason: string | null;
+}
+
+/**
+ * Matches legitimate AegisLab workspace identifiers (e.g. "ws-default", "ws-alpha",
+ * "ws-1234abcd", or alphanumeric/hyphen/underscore IDs up to 120 chars).
+ * Rejects path traversal (".."), slashes, whitespace, control characters, and separators.
+ */
+const WORKSPACE_ID_FORMAT_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/;
+
+/**
+ * Parses DEV_AUTH_ALLOWED_WORKSPACES safely:
+ * - Unset (undefined): defaults to ['ws-default'].
+ * - Explicitly supplied empty string (""), whitespace-only, or comma-only: fails closed to [].
+ * - Raw input containing ASCII control characters or any non-ASCII character (including
+ *   Unicode NBSP, zero-width spaces, or other Unicode whitespace): fails closed to [].
+ * - Comma-separated list: trims ASCII spaces (0x20) around commas only, validates every entry
+ *   against WORKSPACE_ID_FORMAT_REGEX, fails closed if any entry is empty or malformed, and
+ *   deduplicates valid entries preserving order.
+ */
+export function parseDevAllowedWorkspaces(
+  raw: string | undefined,
+): DevAllowedWorkspacesParseResult {
+  if (raw === undefined) {
+    return { workspaceIds: ['ws-default'], invalidReason: null };
+  }
+  if (raw === '') {
+    return {
+      workspaceIds: [],
+      invalidReason:
+        'DEV_AUTH_ALLOWED_WORKSPACES was explicitly set to an empty string; unset it to use ws-default or provide valid workspace IDs.',
+    };
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    return {
+      workspaceIds: [],
+      invalidReason:
+        'DEV_AUTH_ALLOWED_WORKSPACES contains disallowed control characters.',
+    };
+  }
+  if (/[^\x20-\x7e]/.test(raw)) {
+    return {
+      workspaceIds: [],
+      invalidReason:
+        'DEV_AUTH_ALLOWED_WORKSPACES contains disallowed non-ASCII or Unicode whitespace characters.',
+    };
+  }
+
+  const rawEntries = raw.split(',');
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+
+  for (const part of rawEntries) {
+    const candidate = part.replace(/^ +| +$/g, '');
+    if (!candidate) {
+      return {
+        workspaceIds: [],
+        invalidReason:
+          'DEV_AUTH_ALLOWED_WORKSPACES contains an empty or whitespace-only entry; refusing to fall back to ws-default.',
+      };
+    }
+    if (!WORKSPACE_ID_FORMAT_REGEX.test(candidate)) {
+      return {
+        workspaceIds: [],
+        invalidReason:
+          `DEV_AUTH_ALLOWED_WORKSPACES contains invalid workspace ID "${candidate}". Use 1-120 ASCII alphanumeric, hyphen, or underscore characters starting with a letter or digit.`,
+      };
+    }
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      normalized.push(candidate);
+    }
+  }
+
+  if (normalized.length === 0) {
+    return {
+      workspaceIds: [],
+      invalidReason:
+        'DEV_AUTH_ALLOWED_WORKSPACES was provided as whitespace/empty entries only; refusing to fall back to ws-default.',
+    };
+  }
+  return { workspaceIds: normalized, invalidReason: null };
+}
+
 export interface ServerConfig {
   port: number;
   host: string;
@@ -150,10 +236,8 @@ export function loadServerConfig(): ServerConfig {
   // Never enable dev-auth in production under any circumstance.
   const devAuthRequested = process.env.ENABLE_DEV_AUTH === 'true';
   const devAuthEnabled = !isProduction && devAuthRequested;
-  const rawDevWorkspaces = (process.env.DEV_AUTH_ALLOWED_WORKSPACES || '').trim();
-  const devAuthAllowedWorkspaceIds = rawDevWorkspaces
-    ? Array.from(new Set(rawDevWorkspaces.split(',').map((item) => item.trim()).filter(Boolean)))
-    : ['ws-default'];
+  const devWorkspacesParsed = parseDevAllowedWorkspaces(process.env.DEV_AUTH_ALLOWED_WORKSPACES);
+  const devAuthAllowedWorkspaceIds = devWorkspacesParsed.workspaceIds;
   const authRequiredEnv = process.env.AUTH_REQUIRED === 'true';
 
   const ttlRaw = Number(process.env.SESSION_TTL_MINUTES || 480);
@@ -187,8 +271,35 @@ export function loadServerConfig(): ServerConfig {
   const configWarnings: string[] = [];
   const configFatalErrors: string[] = [];
 
-  if (trustProxyParsed.invalidReason) {
-    configFatalErrors.push(trustProxyParsed.invalidReason);
+  let effectiveTrustProxy: TrustProxyConfigValue = trustProxyParsed.value;
+  let trustProxyInvalidReason: string | null = trustProxyParsed.invalidReason;
+
+  if (trustProxyInvalidReason) {
+    configFatalErrors.push(trustProxyInvalidReason);
+  }
+  if (typeof trustProxyParsed.value === 'number' && trustProxyParsed.value > 1) {
+    const message =
+      `Unsafe TRUST_PROXY=${trustProxyParsed.value}: numeric multi-hop trust cannot verify intermediate proxy IPs. Configure an explicit IP/CIDR allowlist (e.g., TRUST_PROXY=10.0.0.0/8,198.51.100.0/24 or TRUST_PROXY=loopback) and ensure every trusted hop appends X-Forwarded-Proto, X-Forwarded-Host, and X-Forwarded-For.`;
+    if (isProduction) {
+      effectiveTrustProxy = false;
+      trustProxyInvalidReason = message;
+      configFatalErrors.push(message);
+    } else {
+      configWarnings.push(
+        `${message} Numeric multi-hop trust is allowed only outside production for local testing and is rejected when NODE_ENV=production.`,
+      );
+    }
+  } else if (trustProxyParsed.value === 1) {
+    configWarnings.push(
+      'TRUST_PROXY=1 trusts the immediate socket peer by hop count without verifying its IP address. Prefer an explicit IP/CIDR allowlist (e.g., TRUST_PROXY=loopback or <proxy-ip/cidr>) when proxy identity must be verified.',
+    );
+  }
+  if (devWorkspacesParsed.invalidReason) {
+    if (devAuthEnabled) {
+      configFatalErrors.push(devWorkspacesParsed.invalidReason);
+    } else {
+      configWarnings.push(devWorkspacesParsed.invalidReason);
+    }
   }
   if (isProduction && devAuthRequested) {
     configWarnings.push(
@@ -228,8 +339,8 @@ export function loadServerConfig(): ServerConfig {
     port: Number.isFinite(port) && port > 0 ? port : 3000,
     host: '0.0.0.0',
     isProduction,
-    trustProxy: trustProxyParsed.value,
-    trustProxyInvalidReason: trustProxyParsed.invalidReason,
+    trustProxy: effectiveTrustProxy,
+    trustProxyInvalidReason,
     sqliteDbPath: sqliteOverride ? path.resolve(sqliteOverride) : defaultDbPath,
     pythonGatewayUrl: rawGateway ? rawGateway.replace(/\/+$/, '') : null,
     pythonGatewayToken: rawToken || null,

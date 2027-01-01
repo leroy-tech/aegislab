@@ -65,7 +65,12 @@ test('Phase 1.4 source invariants: EvidenceDrawer never defaults missing executi
     'utf8',
   );
   assert.equal(drawerSrc.includes("'engine_live'"), false);
-  assert.equal(drawerSrc.includes("'Not recorded'"), true);
+  assert.equal(drawerSrc.includes('formatExecutionModeLabel('), true);
+  const provenanceSrc = readFileSync(
+    path.resolve(process.cwd(), 'src/utils/provenance.ts'),
+    'utf8',
+  );
+  assert.equal(provenanceSrc.includes('Not recorded / orchestration only'), true);
 
   const pageSrc = readFileSync(
     path.resolve(process.cwd(), 'src/components/modules/UnifiedIntelligencePage.tsx'),

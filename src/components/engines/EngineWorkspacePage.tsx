@@ -9,6 +9,7 @@ import type {
   TargetRecord,
 } from '../../types/domain';
 import { formatShortTime } from '../../utils/formatters';
+import { formatFindingProvenanceLabel } from '../../utils/provenance';
 import { Button } from '../ui/Button';
 import { DataTable, type DataTableColumn } from '../ui/DataTable';
 import { EmptyState } from '../ui/EmptyState';
@@ -150,7 +151,7 @@ export function EngineWorkspacePage({
         <div>
           <div className="text-sm font-medium text-[var(--ink)]">{row.title}</div>
           <div className="text-xs text-[var(--ink-muted)] font-mono mt-0.5">
-            {row.id} · {row.provenance === 'demonstration' ? 'Demo sample' : 'Engine verified'}
+            {row.id} · {formatFindingProvenanceLabel(row)}
           </div>
         </div>
       ),

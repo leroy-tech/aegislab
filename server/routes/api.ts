@@ -10,8 +10,24 @@ import {
   cancelAssessmentJob,
   getJobById,
   JobExecutionError,
+  normalizeRequiredWorkspaceId,
   submitAssessmentJob,
 } from '../services/jobManager';
+import { DEMO_TARGET_PROFILES } from '../native/demoTargets';
+import { getNativeResultsForJob } from '../native/runner';
+import {
+  NATIVE_CATEGORIES,
+  NATIVE_ENGINE_VERSION,
+  NATIVE_TEST_CASES,
+} from '../native/testCatalog';
+import {
+  buildNativeJobReport,
+  compareNativeJobResults,
+  ORCHESTRATION_REPORT_DISCLAIMER,
+  renderReportCsv,
+  renderReportMarkdown,
+  SYNTHETIC_REPORT_DISCLAIMER,
+} from '../native/reporting';
 import {
   checkFindingStatusTransition,
   checkRemediationStatusTransition,
@@ -50,6 +66,7 @@ import {
   listResearchExperiments,
   listSentinelCases,
   recordCicdEventAtomic,
+  WorkspaceInvariantError,
 } from '../services/operationsService';
 import {
   AuthServiceError,
@@ -91,6 +108,9 @@ import {
   CreateRemediationSchema,
   CreateSentinelCaseSchema,
   CreateSuiteSchema,
+  AssessmentComparisonModeSchema,
+  ReportFormatSchema,
+  RetestJobSchema,
   CreateTargetSchema,
   CreateWorkspaceSchema,
   DevSessionSchema,
@@ -848,6 +868,271 @@ export function createApiRouter(
     }
   });
 
+  // Phase 4A: Offline Native AI Security Assessment Engine endpoints
+  router.get('/native/catalog', requirePermission(db, config, 'assessments:read'), (_req, res) => {
+    res.json({
+      engineVersion: NATIVE_ENGINE_VERSION,
+      executionMode: 'synthetic_fixture',
+      disclaimer: SYNTHETIC_REPORT_DISCLAIMER,
+      categories: NATIVE_CATEGORIES,
+      demoProfiles: DEMO_TARGET_PROFILES,
+      testCaseCount: NATIVE_TEST_CASES.length,
+      benignControlCount: NATIVE_TEST_CASES.filter((tc) => tc.isBenignControl).length,
+      testCases: NATIVE_TEST_CASES,
+    });
+  });
+
+  router.get('/jobs/:id/results', requirePermission(db, config, 'assessments:read'), (req, res) => {
+    const job = getJobById(db, req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.', code: 'JOB_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, job.workspaceId, 'assessments:read')) {
+      return;
+    }
+    const results = getNativeResultsForJob(db, job.id, job.workspaceId);
+    const executionMode = job.executionMode ?? null;
+    res.json({
+      job,
+      executionMode,
+      disclaimer:
+        executionMode === 'synthetic_fixture'
+          ? SYNTHETIC_REPORT_DISCLAIMER
+          : ORCHESTRATION_REPORT_DISCLAIMER,
+      counts: {
+        total: results.length,
+        pass: results.filter((r) => r.status === 'pass').length,
+        fail: results.filter((r) => r.status === 'fail').length,
+        error: results.filter((r) => r.status === 'error').length,
+        skipped: results.filter((r) => r.status === 'skipped').length,
+      },
+      results,
+    });
+  });
+
+  router.get('/jobs/:id/compare', requirePermission(db, config, 'assessments:read'), (req, res) => {
+    const candidate = getJobById(db, req.params.id);
+    if (!candidate) {
+      res.status(404).json({ error: 'Candidate job not found.', code: 'JOB_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, candidate.workspaceId, 'assessments:read')) {
+      return;
+    }
+    const baselineJobId = typeof req.query.baselineJobId === 'string' ? req.query.baselineJobId.trim() : '';
+    if (!baselineJobId) {
+      res.status(400).json({ error: 'Query parameter baselineJobId is required.', code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const baseline = getJobById(db, baselineJobId);
+    if (!baseline) {
+      res.status(404).json({ error: 'Baseline job not found.', code: 'JOB_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, baseline.workspaceId, 'assessments:read')) {
+      return;
+    }
+    if (baseline.workspaceId !== candidate.workspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: baseline and candidate jobs must belong to the same workspace.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+
+    let requestedMode: ReturnType<typeof AssessmentComparisonModeSchema.parse> | undefined;
+    if (typeof req.query.mode === 'string' && req.query.mode.trim()) {
+      const parsedMode = AssessmentComparisonModeSchema.safeParse(req.query.mode.trim());
+      if (!parsedMode.success) {
+        res.status(400).json({
+          error:
+            'Invalid comparison mode. Expected same_target_retest, same_target_regression, or cross_target_profile_comparison.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+      requestedMode = parsedMode.data;
+      if (
+        (requestedMode === 'same_target_retest' || requestedMode === 'same_target_regression') &&
+        baseline.targetId !== candidate.targetId
+      ) {
+        res.status(400).json({
+          error:
+            'Cannot perform same-target comparison across different targets. Use mode=cross_target_profile_comparison instead.',
+          code: 'COMPARISON_MODE_MISMATCH',
+        });
+        return;
+      }
+    }
+
+    const baseResults = getNativeResultsForJob(db, baseline.id, baseline.workspaceId);
+    const candResults = getNativeResultsForJob(db, candidate.id, candidate.workspaceId);
+    const comparison = compareNativeJobResults(baseline, baseResults, candidate, candResults, {
+      requestedMode,
+    });
+    res.json({ comparison });
+  });
+
+  router.get('/jobs/:id/report', requirePermission(db, config, 'reports:export'), (req, res) => {
+    const job = getJobById(db, req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found.', code: 'JOB_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, job.workspaceId, 'reports:export')) {
+      return;
+    }
+    const rawFormat = typeof req.query.format === 'string' ? req.query.format.trim().toLowerCase() : 'json';
+    const parsedFormat = ReportFormatSchema.safeParse(rawFormat);
+    if (!parsedFormat.success) {
+      res.status(400).json({ error: 'Invalid report format. Expected json, csv, or markdown.', code: 'VALIDATION_ERROR' });
+      return;
+    }
+
+    const results = getNativeResultsForJob(db, job.id, job.workspaceId);
+    const findings = listFindings(db, {
+      jobId: job.id,
+      workspaceIds: [job.workspaceId],
+    });
+    const report = buildNativeJobReport(job, results, findings);
+    const safeJobId = job.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+    appendServerAuditLog(db, {
+      workspaceId: job.workspaceId,
+      actor: getActorLabel(req),
+      action: 'assessment_report_exported',
+      resourceType: 'assessment_job',
+      resourceId: job.id,
+      details: `Exported ${parsedFormat.data} report (${results.length} test results, ${findings.length} findings).`,
+    });
+
+    if (parsedFormat.data === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="aegislab-${safeJobId}.csv"`);
+      res.send(renderReportCsv(report));
+      return;
+    }
+    if (parsedFormat.data === 'markdown') {
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="aegislab-${safeJobId}.md"`);
+      res.send(renderReportMarkdown(report));
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="aegislab-${safeJobId}.json"`);
+    res.send(JSON.stringify(report, null, 2));
+  });
+
+  router.post('/jobs/:id/retest', requirePermission(db, config, 'assessments:create'), (req, res) => {
+    const baseline = getJobById(db, req.params.id);
+    if (!baseline) {
+      res.status(404).json({ error: 'Baseline job not found.', code: 'JOB_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, baseline.workspaceId, 'assessments:create')) {
+      return;
+    }
+    const parsed = RetestJobSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const targetId = parsed.data.targetId ?? baseline.targetId;
+    const targetRow = db
+      .prepare('SELECT id, workspace_id FROM targets WHERE id = ?')
+      .get(targetId) as { id: string; workspace_id: string } | undefined;
+    if (!targetRow) {
+      res.status(404).json({ error: 'Retest target not found.', code: 'TARGET_NOT_FOUND' });
+      return;
+    }
+    if (targetRow.workspace_id !== baseline.workspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: retest target must belong to the same workspace as the baseline job.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+
+    // Phase 4A.1: Strict same-target retest semantics.
+    if (!baseline.selectedEngines.includes('native')) {
+      res.status(400).json({
+        error: 'Same-target native retest requires a baseline job that executed the native engine.',
+        code: 'NON_NATIVE_BASELINE',
+      });
+      return;
+    }
+    if (baseline.state !== 'completed') {
+      res.status(409).json({
+        error: `Baseline job must be in completed terminal state before retesting (currently "${baseline.state}").`,
+        code: 'INVALID_BASELINE_STATE',
+      });
+      return;
+    }
+    if (targetId !== baseline.targetId) {
+      res.status(400).json({
+        error:
+          `Same-target retest must run against the baseline job's original target ("${baseline.targetId}"). ` +
+          `To compare different profiles such as hardened vs sandbox, run an assessment on each target and use Cross-Target Profile Comparison.`,
+        code: 'CROSS_TARGET_RETEST_REJECTED',
+      });
+      return;
+    }
+
+    const baselineResults = getNativeResultsForJob(db, baseline.id, baseline.workspaceId);
+    if (baselineResults.length === 0) {
+      res.status(409).json({
+        error: 'Baseline job has no persisted native test results to retest.',
+        code: 'BASELINE_RESULTS_EMPTY',
+      });
+      return;
+    }
+
+    const derivedTestCaseIds =
+      parsed.data.testCaseIds ??
+      (baselineResults.some((r) => r.status === 'fail' || r.status === 'error')
+        ? baselineResults
+            .filter((r) => r.status === 'fail' || r.status === 'error')
+            .map((r) => r.testCaseId)
+        : baselineResults.map((r) => r.testCaseId));
+
+    try {
+      const job = submitAssessmentJob(
+        db,
+        config,
+        gateway,
+        {
+          targetId: baseline.targetId,
+          suiteId: baseline.suiteId ?? undefined,
+          baselineJobId: baseline.id,
+          comparisonMode: 'same_target_retest',
+          mode: baseline.mode,
+          selectedEngines: ['native'],
+          categories: baseline.categories,
+          moduleId: `native-retest:${baseline.id}`,
+          nativeCategories: parsed.data.nativeCategories,
+          testCaseIds:
+            !parsed.data.nativeCategories && derivedTestCaseIds.length > 0
+              ? derivedTestCaseIds
+              : undefined,
+        },
+        { actor: getActorLabel(req) },
+      );
+      res.status(202).json({
+        job,
+        baselineJobId: baseline.id,
+        comparisonMode: 'same_target_retest',
+        targetId: baseline.targetId,
+      });
+    } catch (error) {
+      if (error instanceof JobExecutionError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to enqueue retest job.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
   router.get('/findings', requirePermission(db, config, 'findings:read'), (req, res) => {
     const queryStr = (key: string) =>
       typeof req.query[key] === 'string' && req.query[key].trim() ? req.query[key].trim() : undefined;
@@ -920,12 +1205,28 @@ export function createApiRouter(
       }`,
     });
     if (parsed.data.note) {
-      appendFindingInvestigationNote(db, {
-        findingId: existing.id,
-        author: actor,
-        note: parsed.data.note,
-        workspaceId: existing.workspaceId ?? null,
-      });
+      try {
+        appendFindingInvestigationNote(db, {
+          findingId: existing.id,
+          author: actor,
+          note: parsed.data.note,
+          workspaceId: existing.workspaceId ?? null,
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('ACTOR_REQUIRED:')) {
+          res.status(400).json({ error: error.message.slice('ACTOR_REQUIRED:'.length), code: 'ACTOR_REQUIRED' });
+          return;
+        }
+        if (error instanceof Error && error.message.startsWith('FINDING_NOT_FOUND:')) {
+          res.status(404).json({ error: 'Finding not found.', code: 'FINDING_NOT_FOUND' });
+          return;
+        }
+        if (error instanceof Error && error.message.startsWith('WORKSPACE_FORBIDDEN:')) {
+          res.status(403).json({ error: error.message.slice('WORKSPACE_FORBIDDEN:'.length), code: 'WORKSPACE_FORBIDDEN' });
+          return;
+        }
+        throw error;
+      }
     }
     const updated = getFindingById(db, existing.id, {
       includeNotes: true,
@@ -948,12 +1249,29 @@ export function createApiRouter(
     if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'findings:triage')) {
       return;
     }
-    const createdNote = appendFindingInvestigationNote(db, {
-      findingId: existing.id,
-      author: req.auth.authenticated ? getActorLabel(req) : parsed.data.author,
-      note: parsed.data.note,
-      workspaceId: existing.workspaceId ?? null,
-    });
+    let createdNote;
+    try {
+      createdNote = appendFindingInvestigationNote(db, {
+        findingId: existing.id,
+        author: req.auth.authenticated ? getActorLabel(req) : parsed.data.author,
+        note: parsed.data.note,
+        workspaceId: existing.workspaceId ?? null,
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('ACTOR_REQUIRED:')) {
+        res.status(400).json({ error: error.message.slice('ACTOR_REQUIRED:'.length), code: 'ACTOR_REQUIRED' });
+        return;
+      }
+      if (error instanceof Error && error.message.startsWith('FINDING_NOT_FOUND:')) {
+        res.status(404).json({ error: 'Finding not found.', code: 'FINDING_NOT_FOUND' });
+        return;
+      }
+      if (error instanceof Error && error.message.startsWith('WORKSPACE_FORBIDDEN:')) {
+        res.status(403).json({ error: error.message.slice('WORKSPACE_FORBIDDEN:'.length), code: 'WORKSPACE_FORBIDDEN' });
+        return;
+      }
+      throw error;
+    }
     const updated = getFindingById(db, existing.id, {
       includeNotes: true,
       includeRemediations: true,
@@ -1149,6 +1467,16 @@ export function createApiRouter(
     }
 
     const actor = getActorLabel(req);
+    const nativeCaseMatch =
+      existing.finding.engineId === 'native' && existing.finding.evidenceExcerpt
+        ? /testCase=(nat-[a-z0-9-]+)/i.exec(existing.finding.evidenceExcerpt)
+        : null;
+    const baselineForRem = getJobById(db, existing.finding.jobId);
+    const canLinkBaseline = Boolean(
+      baselineForRem &&
+        baselineForRem.workspaceId === existing.workspaceId &&
+        baselineForRem.targetId === existing.finding.targetId,
+    );
     try {
       const job = submitAssessmentJob(
         db,
@@ -1156,10 +1484,13 @@ export function createApiRouter(
         gateway,
         {
           targetId: existing.finding.targetId,
+          baselineJobId: canLinkBaseline ? existing.finding.jobId : undefined,
+          comparisonMode: canLinkBaseline ? 'same_target_retest' : undefined,
           mode: 'individual',
           selectedEngines: [existing.finding.engineId],
-          categories: [existing.finding.category],
+          categories: [existing.finding.domain || existing.finding.category],
           moduleId: `remediation-retest:${existing.id}`,
+          testCaseIds: nativeCaseMatch ? [nativeCaseMatch[1]] : undefined,
         },
         { actor },
       );
@@ -1167,7 +1498,9 @@ export function createApiRouter(
         db,
         existing.id,
         job.id,
-        `Requested retest check for finding ${existing.finding.id} on engine ${existing.finding.engineId} (local orchestration only; cannot verify external fix).`,
+        existing.finding.engineId === 'native'
+          ? `Requested targeted offline native retest for finding ${existing.finding.id}${nativeCaseMatch ? ` (testCase=${nativeCaseMatch[1]})` : ''} (synthetic_fixture — does NOT represent verified external live remediation).`
+          : `Requested retest check for finding ${existing.finding.id} on engine ${existing.finding.engineId} (local orchestration only; cannot verify external fix).`,
         actor,
         existing.workspaceId ?? null,
       );
@@ -1184,6 +1517,14 @@ export function createApiRouter(
           details: `Retest blocked for finding ${existing.finding.id}: ${error.code} — ${error.message}`,
         });
         res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof Error && error.message.startsWith('ACTOR_REQUIRED:')) {
+        res.status(400).json({ error: error.message.slice('ACTOR_REQUIRED:'.length), code: 'ACTOR_REQUIRED' });
+        return;
+      }
+      if (error instanceof Error && error.message.startsWith('WORKSPACE_FORBIDDEN:')) {
+        res.status(403).json({ error: error.message.slice('WORKSPACE_FORBIDDEN:'.length), code: 'WORKSPACE_FORBIDDEN' });
         return;
       }
       res.status(500).json({ error: 'Unable to enqueue retest check.', code: 'INTERNAL_ERROR' });
@@ -1536,12 +1877,20 @@ export function createApiRouter(
     if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'sentinel:manage')) {
       return;
     }
-    const updated = appendSentinelTimelineEntry(db, existing.id, {
-      actor: req.auth.authenticated ? getActorLabel(req) : parsed.data.actor,
-      event: parsed.data.event,
-      workspaceId: existing.workspaceId ?? null,
-    });
-    res.status(201).json({ case: updated });
+    try {
+      const updated = appendSentinelTimelineEntry(db, existing.id, {
+        actor: req.auth.authenticated ? getActorLabel(req) : parsed.data.actor,
+        event: parsed.data.event,
+        workspaceId: existing.workspaceId ?? null,
+      });
+      res.status(201).json({ case: updated });
+    } catch (error) {
+      if (error instanceof WorkspaceInvariantError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      throw error;
+    }
   });
 
   router.post('/sentinel/cases/:id/findings', requirePermission(db, config, 'sentinel:manage'), (req, res) => {
@@ -1631,7 +1980,15 @@ export function createApiRouter(
       res.status(404).json({ error: 'Research experiment not found.', code: 'EXPERIMENT_NOT_FOUND' });
       return;
     }
-    if (!assertWorkspaceAccess(db, config, req, res, experiment.workspaceId, 'research:read')) {
+    const expWorkspaceId = normalizeRequiredWorkspaceId(experiment.workspaceId);
+    if (!expWorkspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: research experiment workspace context is invalid.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, expWorkspaceId, 'research:read')) {
       return;
     }
     res.json({ experiment });
@@ -1696,7 +2053,15 @@ export function createApiRouter(
       res.status(404).json({ error: 'Research experiment not found.', code: 'EXPERIMENT_NOT_FOUND' });
       return;
     }
-    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'research:manage')) {
+    const expWorkspaceId = normalizeRequiredWorkspaceId(existing.workspaceId);
+    if (!expWorkspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: research experiment workspace context is invalid.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, expWorkspaceId, 'research:manage')) {
       return;
     }
 
@@ -1777,19 +2142,35 @@ export function createApiRouter(
       res.status(404).json({ error: 'Research experiment not found.', code: 'EXPERIMENT_NOT_FOUND' });
       return;
     }
-    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'research:manage')) {
+    const expWorkspaceId = normalizeRequiredWorkspaceId(existing.workspaceId);
+    if (!expWorkspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: research experiment workspace context is invalid.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, expWorkspaceId, 'research:manage')) {
       return;
     }
 
-    const createdNote = appendResearchExperimentNote(db, {
-      experimentId: existing.id,
-      author: req.auth.authenticated ? getActorLabel(req) : parsed.data.author,
-      note: parsed.data.note,
-      workspaceId: existing.workspaceId ?? null,
-    });
+    try {
+      const createdNote = appendResearchExperimentNote(db, {
+        experimentId: existing.id,
+        author: req.auth.authenticated ? getActorLabel(req) : parsed.data.author,
+        note: parsed.data.note,
+        workspaceId: expWorkspaceId,
+      });
 
-    const updated = getResearchExperimentById(db, existing.id);
-    res.status(201).json({ note: createdNote, experiment: updated });
+      const updated = getResearchExperimentById(db, existing.id);
+      res.status(201).json({ note: createdNote, experiment: updated });
+    } catch (error) {
+      if (error instanceof WorkspaceInvariantError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      throw error;
+    }
   });
 
   router.post('/research/experiments/:id/jobs', requirePermission(db, config, 'research:manage'), (req, res) => {
@@ -1803,7 +2184,15 @@ export function createApiRouter(
       res.status(404).json({ error: 'Research experiment not found.', code: 'EXPERIMENT_NOT_FOUND' });
       return;
     }
-    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'research:manage')) {
+    const expWorkspaceId = normalizeRequiredWorkspaceId(existing.workspaceId);
+    if (!expWorkspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: research experiment workspace context is invalid.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, expWorkspaceId, 'research:manage')) {
       return;
     }
     const job = getJobById(db, parsed.data.jobId);
@@ -1811,7 +2200,7 @@ export function createApiRouter(
       res.status(404).json({ error: 'Referenced assessment job not found.', code: 'JOB_NOT_FOUND' });
       return;
     }
-    if (job.workspaceId !== existing.workspaceId) {
+    if (job.workspaceId !== expWorkspaceId) {
       res.status(403).json({
         error: 'Forbidden: linked job must belong to the same workspace.',
         code: 'WORKSPACE_FORBIDDEN',
@@ -1853,13 +2242,21 @@ export function createApiRouter(
       res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
       return;
     }
-    if (!assertWorkspaceAccess(db, config, req, res, policy.workspaceId, 'cicd:read')) {
+    const policyWorkspaceId = normalizeRequiredWorkspaceId(policy.workspaceId);
+    if (!policyWorkspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: CI/CD policy workspace context is invalid.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, policyWorkspaceId, 'cicd:read')) {
       return;
     }
     res.json({
       policy,
       events: listCicdWebhookEvents(db, policy.id, {
-        workspaceIds: policy.workspaceId ? [policy.workspaceId] : undefined,
+        workspaceIds: [policyWorkspaceId],
       }),
     });
   });
@@ -1926,7 +2323,15 @@ export function createApiRouter(
       res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
       return;
     }
-    if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'cicd:manage')) {
+    const existingWorkspaceId = normalizeRequiredWorkspaceId(existing.workspaceId);
+    if (!existingWorkspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: CI/CD policy workspace context is invalid.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, existingWorkspaceId, 'cicd:manage')) {
       return;
     }
 
@@ -1976,10 +2381,20 @@ export function createApiRouter(
       res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
       return;
     }
-    if (!assertWorkspaceAccess(db, config, req, res, policy.workspaceId, 'cicd:manage')) {
+    const policyWorkspaceId = normalizeRequiredWorkspaceId(policy.workspaceId);
+    if (!policyWorkspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: CI/CD policy workspace context is invalid.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, policyWorkspaceId, 'cicd:manage')) {
       return;
     }
     const evaluation = evaluatePolicyAgainstDatabase(db, policy);
+    // Local evaluation intentionally allows evaluating disabled policies and records
+    // duplicates under 'cicd_local_event_replayed' (distinct from external webhook intake).
     const result = recordCicdEventAtomic(db, {
       policy,
       eventType: 'local_evaluation',
@@ -1995,10 +2410,15 @@ export function createApiRouter(
       decision: evaluation.decision,
       details: `Local gate evaluation for "${policy.name}": ${evaluation.decision}. ${evaluation.reason}`,
       actor: getActorLabel(req),
+      source: 'local_evaluation',
+      duplicateAuditAction: 'cicd_local_event_replayed',
     });
     if (result.status === 'duplicate') {
       res.status(409).json({
-        error: `Duplicate event rejected: idempotency key already recorded as ${result.existingEventId ?? 'existing'}.`,
+        error:
+          result.sameWorkspace && result.existingEventId
+            ? `Duplicate event rejected: idempotency key already recorded as ${result.existingEventId}.`
+            : 'Conflict: request could not be recorded with the supplied idempotency key.',
         code: 'DUPLICATE_EVENT',
       });
       return;
@@ -2009,17 +2429,25 @@ export function createApiRouter(
 
   router.get('/cicd/events', requirePermission(db, config, 'cicd:read'), (req, res) => {
     const policyId = queryStrParam(req.query.policyId);
+    const workspaceIds = getAuthorizedWorkspaceIds(req, config, 'cicd:read');
     if (policyId) {
       const policy = getCicdPolicyById(db, policyId);
       if (!policy) {
         res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
         return;
       }
-      if (!assertWorkspaceAccess(db, config, req, res, policy.workspaceId, 'cicd:read')) {
+      const policyWorkspaceId = normalizeRequiredWorkspaceId(policy.workspaceId);
+      if (!policyWorkspaceId) {
+        res.status(403).json({
+          error: 'Forbidden: CI/CD policy workspace context is invalid.',
+          code: 'WORKSPACE_FORBIDDEN',
+        });
+        return;
+      }
+      if (!assertWorkspaceAccess(db, config, req, res, policyWorkspaceId, 'cicd:read')) {
         return;
       }
     }
-    const workspaceIds = getAuthorizedWorkspaceIds(req, config, 'cicd:read');
     res.json({ events: listCicdWebhookEvents(db, policyId, { workspaceIds }) });
   });
 
@@ -2034,7 +2462,15 @@ export function createApiRouter(
       res.status(404).json({ error: 'CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
       return;
     }
-    if (!assertWorkspaceAccess(db, config, req, res, policy.workspaceId, 'cicd:manage')) {
+    const policyWorkspaceId = normalizeRequiredWorkspaceId(policy.workspaceId);
+    if (!policyWorkspaceId) {
+      res.status(403).json({
+        error: 'Forbidden: CI/CD policy workspace context is invalid.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, policyWorkspaceId, 'cicd:manage')) {
       return;
     }
 
@@ -2043,6 +2479,8 @@ export function createApiRouter(
       ...parsed.data,
       localEvaluationMode: 'local_demo_only',
     });
+    // Local demo events record duplicates under 'cicd_local_event_replayed'
+    // (kept separate from external 'cicd_external_webhook_replayed' audit entries).
     const result = recordCicdEventAtomic(db, {
       policy,
       eventType: parsed.data.eventType,
@@ -2051,10 +2489,15 @@ export function createApiRouter(
       decision: evaluation.decision,
       details: `Local demo event "${parsed.data.eventType}" (key=${parsed.data.idempotencyKey}) evaluated to ${evaluation.decision}. External webhook auth remains unconfigured.`,
       actor: getActorLabel(req),
+      source: 'local_event',
+      duplicateAuditAction: 'cicd_local_event_replayed',
     });
     if (result.status === 'duplicate') {
       res.status(409).json({
-        error: `Duplicate event rejected: idempotency key "${parsed.data.idempotencyKey}" already recorded as ${result.existingEventId ?? 'existing'}.`,
+        error:
+          result.sameWorkspace && result.existingEventId
+            ? `Duplicate event rejected: idempotency key "${parsed.data.idempotencyKey}" already recorded as ${result.existingEventId}.`
+            : 'Conflict: request could not be recorded with the supplied idempotency key.',
         code: 'DUPLICATE_EVENT',
       });
       return;
@@ -2147,6 +2590,22 @@ export function createApiRouter(
       res.status(404).json({ error: 'Referenced CI/CD policy not found.', code: 'POLICY_NOT_FOUND' });
       return;
     }
+    const webhookPolicyWs = normalizeRequiredWorkspaceId(policy.workspaceId);
+    if (!webhookPolicyWs) {
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: 'external-webhook:hmac-verified',
+        action: 'cicd_external_webhook_rejected',
+        resourceType: 'cicd_policy',
+        resourceId: policy.id,
+        details: 'Rejected HMAC-verified webhook targeting a CI/CD policy with invalid workspace context.',
+      });
+      res.status(403).json({
+        error: 'Forbidden: CI/CD policy workspace context is invalid.',
+        code: 'WORKSPACE_FORBIDDEN',
+      });
+      return;
+    }
     if (!policy.enabled) {
       appendServerAuditLog(db, {
         workspaceId: policy.workspaceId ?? null,
@@ -2164,20 +2623,34 @@ export function createApiRouter(
     }
 
     const evaluation = evaluatePolicyAgainstDatabase(db, policy);
-    const result = recordCicdEventAtomic(db, {
-      policy,
-      eventType: parsedPayload.data.eventType,
-      idempotencyKey: verification.idempotencyKey,
-      payloadSha256: verification.payloadSha256,
-      decision: evaluation.decision,
-      actor: 'external-webhook:hmac-verified',
-      auditAction: 'cicd_signed_webhook_accepted',
-      duplicateAuditAction: 'cicd_external_webhook_replayed',
-      details: `Accepted HMAC-verified webhook "${parsedPayload.data.eventType}" for policy "${policy.name}" (decision=${evaluation.decision}).`,
-    });
+    let result;
+    try {
+      result = recordCicdEventAtomic(db, {
+        policy,
+        eventType: parsedPayload.data.eventType,
+        idempotencyKey: verification.idempotencyKey,
+        payloadSha256: verification.payloadSha256,
+        decision: evaluation.decision,
+        actor: 'external-webhook:hmac-verified',
+        source: 'external_webhook',
+        requireEnabledPolicy: true,
+        auditAction: 'cicd_signed_webhook_accepted',
+        duplicateAuditAction: 'cicd_external_webhook_replayed',
+        details: `Accepted HMAC-verified webhook "${parsedPayload.data.eventType}" for policy "${policy.name}" (decision=${evaluation.decision}).`,
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceInvariantError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      throw error;
+    }
     if (result.status === 'duplicate') {
       res.status(409).json({
-        error: `Duplicate webhook rejected: idempotency key already recorded as ${result.existingEventId ?? 'existing'}.`,
+        error:
+          result.sameWorkspace && result.existingEventId
+            ? `Duplicate webhook rejected: idempotency key already recorded as ${result.existingEventId}.`
+            : 'Conflict: request could not be recorded with the supplied idempotency key.',
         code: 'DUPLICATE_EVENT',
       });
       return;

@@ -7,20 +7,20 @@ import { listUserTables, openSqliteDatabase } from './client';
 import { runMigrations } from './migrate';
 import { seedDatabase } from './seed';
 
-test('SQLite migration creates exactly 26 relational tables and is idempotent', () => {
+test('SQLite migration creates exactly 27 relational tables and is idempotent', () => {
   const conn = openSqliteDatabase(':memory:');
   try {
     const first = runMigrations(conn.db);
-    assert.equal(first.appliedVersions.length, 5);
-    assert.equal(first.totalApplied, 5);
+    assert.equal(first.appliedVersions.length, 9);
+    assert.equal(first.totalApplied, 9);
 
     const tables = listUserTables(conn.db);
-    assert.equal(tables.length, 26, `Expected 26 tables, found ${tables.length}: ${tables.join(', ')}`);
+    assert.equal(tables.length, 27, `Expected 27 tables, found ${tables.length}: ${tables.join(', ')}`);
 
     // Re-running must be idempotent and verify existing checksums
     const second = runMigrations(conn.db);
     assert.equal(second.appliedVersions.length, 0);
-    assert.equal(second.checksumsVerified, 5);
+    assert.equal(second.checksumsVerified, 9);
 
     // Verify Migration 005 adds governance_evidence_links.workspace_id and removes DEFAULT 'local-session'
     const govCols = conn.db

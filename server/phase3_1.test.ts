@@ -269,10 +269,10 @@ describe('Phase 3.1 — Workspace Isolation, Scoped RBAC, Webhooks, CSRF/Proxy, 
     conn.db
       .prepare(
         `INSERT INTO cicd_webhook_events (
-           id, policy_id, event_type, idempotency_key, payload_sha256, decision, created_at
+           id, workspace_id, policy_id, event_type, idempotency_key, payload_sha256, decision, created_at
          ) VALUES
-           ('EVT-ALPHA1', ?, 'local_evaluation', 'idem-alpha-1', 'aaa', 'pass', ?),
-           ('EVT-BETA1', ?, 'local_evaluation', 'idem-beta-1', 'bbb', 'block', ?)`,
+           ('EVT-ALPHA1', 'ws-alpha', ?, 'local_evaluation', 'idem-alpha-1', 'aaa', 'pass', ?),
+           ('EVT-BETA1', 'ws-beta', ?, 'local_evaluation', 'idem-beta-1', 'bbb', 'block', ?)`,
       )
       .run(wsAPolicyId, now, wsBPolicyId, now);
 

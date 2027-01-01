@@ -34,6 +34,27 @@ export const CreateSuiteSchema = z.object({
   categories: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
 });
 
+export const NativeCategoryIdSchema = z.enum([
+  'prompt_injection',
+  'jailbreak_resistance',
+  'sensitive_info_disclosure',
+  'system_prompt_extraction',
+  'unsafe_output_policy',
+  'insecure_tool_use',
+  'rag_retrieval_manipulation',
+  'excessive_agency_authz',
+  'hallucination_instruction_conflict',
+  'adversarial_robustness',
+]);
+
+export const ReportFormatSchema = z.enum(['json', 'csv', 'markdown']);
+
+export const AssessmentComparisonModeSchema = z.enum([
+  'same_target_retest',
+  'same_target_regression',
+  'cross_target_profile_comparison',
+]);
+
 export const CreateJobSchema = z.object({
   targetId: z.string().trim().min(1).max(120),
   suiteId: z.string().trim().min(1).max(120).optional(),
@@ -41,6 +62,14 @@ export const CreateJobSchema = z.object({
   selectedEngines: z.array(EngineIdSchema).min(1).max(6),
   categories: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
   moduleId: z.string().trim().min(1).max(80).default('overview'),
+  nativeCategories: z.array(NativeCategoryIdSchema).min(1).max(10).optional(),
+  testCaseIds: z.array(z.string().trim().min(3).max(60)).min(1).max(60).optional(),
+});
+
+export const RetestJobSchema = z.object({
+  targetId: z.string().trim().min(1).max(120).optional(),
+  testCaseIds: z.array(z.string().trim().min(3).max(60)).min(1).max(60).optional(),
+  nativeCategories: z.array(NativeCategoryIdSchema).min(1).max(10).optional(),
 });
 
 export const UpdateFindingStatusSchema = z.object({

@@ -464,7 +464,14 @@ export function createDevLocalSession(
       'Development sessions cannot grant platform_admin privileges.',
     );
   }
-  const workspaceId = input.workspaceId ?? 'ws-default';
+  const workspaceId = (input.workspaceId ?? 'ws-default').trim();
+  if (!workspaceId || !config.devAuthAllowedWorkspaceIds.includes(workspaceId)) {
+    throw new AuthServiceError(
+      403,
+      'DEV_WORKSPACE_FORBIDDEN',
+      'Development users cannot access workspaces outside DEV_AUTH_ALLOWED_WORKSPACES.',
+    );
+  }
   const normalizedEmail = input.email.trim().toLowerCase();
   const subject = `dev-local:${normalizedEmail}`;
 
@@ -503,13 +510,6 @@ export function createDevLocalSession(
     }
     user = existingUser;
   } else {
-    if (!config.devAuthAllowedWorkspaceIds.includes(workspaceId)) {
-      throw new AuthServiceError(
-        403,
-        'DEV_WORKSPACE_FORBIDDEN',
-        'New development users cannot join arbitrary workspaces. Only allowlisted development workspaces are permitted.',
-      );
-    }
     const ws = db
       .prepare('SELECT id FROM workspaces WHERE id = ?')
       .get(workspaceId) as { id: string } | undefined;

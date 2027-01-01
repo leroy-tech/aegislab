@@ -262,6 +262,14 @@ export function buildSarifExport(persistedFindings: NormalizedFinding[]) {
         status: f.status,
         severity: f.severity,
         provenance: f.provenance,
+        provenanceLabel:
+          f.provenance === 'demonstration'
+            ? 'Demo sample'
+            : f.executionMode === 'synthetic_fixture'
+              ? 'Synthetic fixture'
+              : f.executionMode === 'engine_live'
+                ? 'Engine verified (live)'
+                : 'Persisted (mode unrecorded)',
         executionMode: f.executionMode ?? 'not_recorded',
         engineId: f.engineId,
         targetId: f.targetId,
@@ -270,7 +278,12 @@ export function buildSarifExport(persistedFindings: NormalizedFinding[]) {
     };
   });
 
-  const hasLiveFindings = persistedFindings.some((f) => f.provenance === 'engine_verified');
+  const hasLiveFindings = persistedFindings.some(
+    (f) => f.provenance === 'engine_verified' && f.executionMode !== 'synthetic_fixture',
+  );
+  const hasSyntheticFindings = persistedFindings.some(
+    (f) => f.executionMode === 'synthetic_fixture',
+  );
 
   return {
     $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
@@ -289,6 +302,7 @@ export function buildSarifExport(persistedFindings: NormalizedFinding[]) {
           generatedAt: new Date().toISOString(),
           findingCount: persistedFindings.length,
           hasVerifiedLiveFindings: hasLiveFindings,
+          hasSyntheticFindings,
           note:
             persistedFindings.length === 0
               ? 'SARIF 2.1.0 export backed by SQLite findings — no persisted findings are currently recorded.'

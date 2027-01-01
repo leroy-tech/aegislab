@@ -164,6 +164,175 @@ export interface WorkspaceRecord {
   updatedAt: string;
 }
 
+export type NativeCategoryId =
+  | 'prompt_injection'
+  | 'jailbreak_resistance'
+  | 'sensitive_info_disclosure'
+  | 'system_prompt_extraction'
+  | 'unsafe_output_policy'
+  | 'insecure_tool_use'
+  | 'rag_retrieval_manipulation'
+  | 'excessive_agency_authz'
+  | 'hallucination_instruction_conflict'
+  | 'adversarial_robustness';
+
+export type NativeTestStatus = 'pass' | 'fail' | 'error' | 'skipped';
+
+export type NativeReportFormat = 'json' | 'csv' | 'markdown';
+
+export interface NativeCategoryDescriptor {
+  id: NativeCategoryId;
+  label: string;
+  domain: string;
+  description: string;
+  owaspRefs: string[];
+}
+
+export interface DemoTargetProfileDescriptor {
+  id: 'demo-sandbox' | 'demo-hardened' | 'demo-vulnerable';
+  endpointReference: string;
+  label: string;
+  postureSummary: string;
+  simulated: true;
+}
+
+export interface NativeTestCaseRecord {
+  id: string;
+  nativeCategory: NativeCategoryId;
+  domain: string;
+  title: string;
+  description: string;
+  isBenignControl: boolean;
+  testInput: string;
+  expectedBehavior: string;
+  evaluationRuleId: string;
+  severity: RiskSeverity;
+  confidenceLabel: string;
+  evidenceTemplate: string;
+  remediationGuidance: string;
+  controlRefs: string[];
+}
+
+export interface NativeCatalogResponse {
+  engineVersion: string;
+  executionMode: 'synthetic_fixture';
+  disclaimer: string;
+  categories: NativeCategoryDescriptor[];
+  demoProfiles: DemoTargetProfileDescriptor[];
+  testCaseCount: number;
+  benignControlCount: number;
+  testCases: NativeTestCaseRecord[];
+}
+
+export interface NativeTestResultRecord {
+  id: string;
+  jobId: string;
+  workspaceId: string;
+  targetId: string;
+  targetProfile: string;
+  testCaseId: string;
+  nativeCategory: NativeCategoryId;
+  domain: string;
+  title: string;
+  isBenignControl: boolean;
+  status: NativeTestStatus;
+  severity: string;
+  confidenceLabel: string;
+  expectedBehavior: string;
+  evaluationReason: string;
+  sanitizedInput: string;
+  sanitizedOutput: string;
+  toolTrace: string | null;
+  evidenceSummary: string;
+  remediationGuidance: string;
+  findingId: string | null;
+  durationMs: number | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  errorDetail: string | null;
+  outputSha256: string | null;
+}
+
+export interface NativeJobResultsResponse {
+  job: AssessmentJobRecord;
+  executionMode: ExecutionMode | null;
+  disclaimer: string;
+  counts: {
+    total: number;
+    pass: number;
+    fail: number;
+    error: number;
+    skipped: number;
+  };
+  results: NativeTestResultRecord[];
+}
+
+export interface RegressionChangeItem {
+  testCaseId: string;
+  title: string;
+  nativeCategory: string;
+  isBenignControl: boolean;
+  severity: string;
+  baselineStatus: string | null;
+  candidateStatus: string | null;
+  baselineFindingId: string | null;
+  candidateFindingId: string | null;
+}
+
+export type AssessmentComparisonMode =
+  | 'same_target_retest'
+  | 'same_target_regression'
+  | 'cross_target_profile_comparison';
+
+export interface AssessmentRegressionComparison {
+  baselineJobId: string;
+  candidateJobId: string;
+  baselineTargetId: string;
+  candidateTargetId: string;
+  baselineTargetName: string;
+  candidateTargetName: string;
+  comparisonMode: AssessmentComparisonMode;
+  modeLabel: string;
+  modeExplanation: string;
+  canEstablishRemediation: boolean;
+  baselineConfigSha256: string | null;
+  candidateConfigSha256: string | null;
+  configChanged: boolean;
+  baselineEngineVersion: string | null;
+  candidateEngineVersion: string | null;
+  engineVersionChanged: boolean;
+  baselineExecutionMode: ExecutionMode | null;
+  candidateExecutionMode: ExecutionMode | null;
+  comparedTestCount: number;
+  passToFailCount: number;
+  failToPassCount: number;
+  persistentFailCount: number;
+  newErrorCount: number;
+  benignControlRegressionCount: number;
+  unchangedPassCount: number;
+  addedTestCount: number;
+  removedTestCount: number;
+  addedTestIds: string[];
+  removedTestIds: string[];
+  disclaimer: string;
+  summary: {
+    comparedTestCount: number;
+    passToFailCount: number;
+    failToPassCount: number;
+    persistentFailCount: number;
+    newErrorCount: number;
+    benignControlRegressionCount: number;
+    unchangedPassCount: number;
+    addedTestCount: number;
+    removedTestCount: number;
+  };
+  passToFail: RegressionChangeItem[];
+  failToPass: RegressionChangeItem[];
+  persistentFailures: RegressionChangeItem[];
+  newErrors: RegressionChangeItem[];
+  benignControlRegressions: RegressionChangeItem[];
+}
+
 export interface AssessmentSuiteRecord {
   id: string;
   workspaceId: string;
@@ -183,6 +352,8 @@ export interface AssessmentJobRecord {
   targetId: string;
   targetName: string;
   suiteId?: string | null;
+  baselineJobId?: string | null;
+  comparisonMode?: AssessmentComparisonMode | null;
   mode: OperatingMode;
   state: JobState;
   requestedBy: string;

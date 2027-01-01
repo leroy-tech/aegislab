@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AuthMode, AuthUser } from '../../src/types/domain';
@@ -72,14 +73,91 @@ export function extractAuthToken(req: Request): { token: string; source: 'cookie
   return null;
 }
 
-const VALID_HOST_PORT_REGEX = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$/;
+const DNS_LABEL_REGEX = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const STRICT_PORT_REGEX = /^[1-9]\d{0,4}$/;
+
+/**
+ * Validates HTTP Host / X-Forwarded-Host values strictly:
+ * - Accepts valid IPv4, bracketed IPv6, or RFC-1123 DNS hostnames.
+ * - Rejects malformed labels (leading/trailing/consecutive dots, invalid chars, numeric-only non-IPv4).
+ * - Rejects TCP ports outside 1–65535, leading zeros, or empty/non-numeric ports.
+ */
+export function isValidHostHeaderValue(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const value = raw.trim();
+  if (!value || value.length > 260) return false;
+  if (/[\s/?#@%\\,\x00-\x1f\x7f]/.test(value)) return false;
+
+  let hostPart = value;
+  let portPart: string | null = null;
+
+  if (value.startsWith('[')) {
+    const closeIdx = value.indexOf(']');
+    if (closeIdx <= 1) return false;
+    const ipv6Inner = value.slice(1, closeIdx);
+    if (isIP(ipv6Inner) !== 6) return false;
+    const remainder = value.slice(closeIdx + 1);
+    if (remainder) {
+      if (!remainder.startsWith(':')) return false;
+      portPart = remainder.slice(1);
+    }
+    hostPart = ipv6Inner;
+  } else {
+    const firstColon = value.indexOf(':');
+    const lastColon = value.lastIndexOf(':');
+    if (firstColon !== lastColon) {
+      // Unbracketed IPv6 or multiple colons are invalid in Host header
+      return false;
+    }
+    if (lastColon !== -1) {
+      hostPart = value.slice(0, lastColon);
+      portPart = value.slice(lastColon + 1);
+    }
+    if (!hostPart) return false;
+    if (isIP(hostPart) === 4) {
+      // Valid IPv4 literal
+    } else {
+      if (hostPart.length > 253) return false;
+      if (hostPart.startsWith('.') || hostPart.endsWith('.') || hostPart.includes('..')) {
+        return false;
+      }
+      const labels = hostPart.split('.');
+      if (labels.some((label) => !DNS_LABEL_REGEX.test(label))) {
+        return false;
+      }
+      // Reject all-numeric dotted strings that failed isIP(4), e.g., 999.999.999.999
+      if (labels.every((label) => /^\d+$/.test(label))) {
+        return false;
+      }
+    }
+  }
+
+  if (portPart !== null) {
+    if (!STRICT_PORT_REGEX.test(portPart)) return false;
+    const port = Number(portPart);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+
+  return true;
+}
+
+export function isValidForwardedProto(raw: string): 'http' | 'https' | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  if (/[\x00-\x1f\x7f]/.test(raw)) return null;
+  if (raw !== raw.trim()) return null;
+  const normalized = raw.toLowerCase();
+  if (normalized === 'http' || normalized === 'https') {
+    return normalized;
+  }
+  return null;
+}
 
 type TrustProxyFn = (addr: string | undefined, hopIndex: number) => boolean;
 
 /**
  * Counts how many trusted proxy hops are actually present at the right side of the
- * connection chain using Express's compiled `trust proxy fn`.
- * Never trusts leftmost client-supplied header values.
+ * connection chain using Express's compiled `trust proxy fn` and `X-Forwarded-For`.
+ * Never trusts leftmost client-supplied header values beyond verified trusted hops.
  */
 function getTrustedProxyHopInfo(
   req: Request,
@@ -94,18 +172,22 @@ function getTrustedProxyHopInfo(
     return { peerTrusted: false, trustedProtoHostHops: 0 };
   }
 
-  // Express's hop-count trust function trusts indices 0..N-1.
-  if (typeof config.trustProxy === 'number') {
-    return { peerTrusted: true, trustedProtoHostHops: 1 };
-  }
-
-  // For subnet/IP allowlists, walk X-Forwarded-For from right to left and only count
-  // proxies that match the configured trust predicate.
   const rawXff = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'] : '';
   const xffEntries = rawXff
     .split(',')
     .map((item) => item.trim())
     .filter(Boolean);
+
+  // Express's numeric hop-count trusts indices 0..N-1 (where index 0 is the immediate socket peer).
+  // Cap trusted hops to the actual observed chain length (socket peer + XFF entries) so a
+  // client bypassing an outer proxy cannot promote an untrusted header into trusted position.
+  if (typeof config.trustProxy === 'number') {
+    const trustedCount = Math.min(config.trustProxy, xffEntries.length + 1);
+    return { peerTrusted: true, trustedProtoHostHops: Math.max(1, trustedCount) };
+  }
+
+  // For subnet/IP allowlists, walk X-Forwarded-For from right to left and only count
+  // proxies that match the configured trust predicate.
   let trustedCount = 1; // immediate socket peer is already verified trusted
   for (let i = xffEntries.length - 1; i >= 0; i -= 1) {
     if (trustFn(xffEntries[i], trustedCount)) {
@@ -117,13 +199,23 @@ function getTrustedProxyHopInfo(
   return { peerTrusted: true, trustedProtoHostHops: trustedCount };
 }
 
+/**
+ * Selects the forwarded-header entry written by the outermost verified trusted proxy hop:
+ * - Index = entries.length - trustedProtoHostHops
+ * - When entries.length > trustedProtoHostHops, leftmost client-spoofed entries are skipped.
+ * - When entries.length < trustedProtoHostHops, the chain is under-filled/ambiguous and fails
+ *   closed (returns null) so an untrusted client cannot spoof a missing outer proxy entry.
+ *
+ * Deployment assumption: in multi-hop topologies, every trusted proxy MUST append its own
+ * X-Forwarded-Proto and X-Forwarded-Host entry (and X-Forwarded-For IP).
+ */
 function getTrustedForwardedHeaderValue(
   req: Request,
   config: ServerConfig,
   headerName: 'x-forwarded-proto' | 'x-forwarded-host',
 ): string | null {
-  const { peerTrusted } = getTrustedProxyHopInfo(req, config);
-  if (!peerTrusted) {
+  const { peerTrusted, trustedProtoHostHops } = getTrustedProxyHopInfo(req, config);
+  if (!peerTrusted || trustedProtoHostHops < 1) {
     return null;
   }
   const raw = req.headers[headerName];
@@ -134,12 +226,10 @@ function getTrustedForwardedHeaderValue(
     .split(',')
     .map((item) => item.trim())
     .filter(Boolean);
-  if (entries.length === 0) {
+  if (entries.length < trustedProtoHostHops) {
     return null;
   }
-  // Always select the rightmost entry written by the nearest trusted proxy hop,
-  // preventing clients from spoofing values prepended to the left of the header.
-  return entries[entries.length - 1];
+  return entries[entries.length - trustedProtoHostHops];
 }
 
 export function getTrustedRequestProtocol(req: Request, config: ServerConfig): 'http' | 'https' {
@@ -147,9 +237,9 @@ export function getTrustedRequestProtocol(req: Request, config: ServerConfig): '
     (req.socket as { encrypted?: boolean } | undefined)?.encrypted ? 'https' : 'http';
   const forwardedProto = getTrustedForwardedHeaderValue(req, config, 'x-forwarded-proto');
   if (forwardedProto) {
-    const lower = forwardedProto.toLowerCase();
-    if (lower === 'https' || lower === 'http') {
-      return lower;
+    const validated = isValidForwardedProto(forwardedProto);
+    if (validated) {
+      return validated;
     }
   }
   return socketProto;
@@ -182,11 +272,11 @@ export function buildClearSessionCookieHeader(req: Request, config: ServerConfig
 
 export function getTrustedRequestHost(req: Request, config: ServerConfig): string {
   const forwardedHost = getTrustedForwardedHeaderValue(req, config, 'x-forwarded-host');
-  if (forwardedHost && VALID_HOST_PORT_REGEX.test(forwardedHost)) {
+  if (forwardedHost && isValidHostHeaderValue(forwardedHost)) {
     return forwardedHost;
   }
   const directHost = String(req.headers.host ?? '').trim();
-  return VALID_HOST_PORT_REGEX.test(directHost) ? directHost : '';
+  return isValidHostHeaderValue(directHost) ? directHost : '';
 }
 
 function isOriginAllowed(origin: string, req: Request, config: ServerConfig): boolean {

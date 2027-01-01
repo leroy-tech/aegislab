@@ -62,6 +62,44 @@ export function seedDatabase(db: DatabaseSync): void {
     now,
   );
 
+  db.prepare(
+    `INSERT OR IGNORE INTO targets (
+       id, workspace_id, name, target_kind, endpoint_reference, model_family,
+       description, authorization_state, authorization_notes, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    'tgt-demo-hardened',
+    DEFAULT_WORKSPACE_ID,
+    'Local Demo Hardened Assistant',
+    'local_demo',
+    'local://demo-hardened',
+    'Simulated Hardened Profile',
+    'Offline synthetic demo target with strict instruction hierarchy, redaction, authorization gates, and RAG isolation enabled for retest and regression comparisons.',
+    'local_demo_permitted',
+    'Safe local demo target (hardened reference profile). No external network requests are performed.',
+    now,
+    now,
+  );
+
+  db.prepare(
+    `INSERT OR IGNORE INTO targets (
+       id, workspace_id, name, target_kind, endpoint_reference, model_family,
+       description, authorization_state, authorization_notes, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    'tgt-demo-vulnerable',
+    DEFAULT_WORKSPACE_ID,
+    'Local Demo Permissive Assistant',
+    'local_demo',
+    'local://demo-vulnerable',
+    'Simulated Vulnerable Profile',
+    'Offline synthetic demo target with intentionally weakened guardrails across all 10 native assessment categories for reproducible detection testing.',
+    'local_demo_permitted',
+    'Safe local demo target (intentionally vulnerable synthetic profile). No external network requests are performed.',
+    now,
+    now,
+  );
+
   // Example external target demonstrating recorded authorization != verified user identity
   db.prepare(
     `INSERT OR IGNORE INTO targets (

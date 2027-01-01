@@ -25,7 +25,7 @@ export const ENGINE_DESCRIPTORS: EngineDescriptor[] = [
     availability: 'local_blueprint',
     availabilityLabel: 'Local Foundation',
     description:
-      'Built-in orchestration layer handling target authorization checks, job lifecycle tracking, normalization, correlation, and audit logging.',
+      'Built-in offline AI security assessment engine (44 test cases across 10 categories including 10 benign controls) running against bundled local demo targets with evidence, correlation, reports, and regression comparisons.',
     categories: [
       'Prompt Security',
       'RAG Security',
@@ -39,7 +39,7 @@ export const ENGINE_DESCRIPTORS: EngineDescriptor[] = [
     defaultContainerImage: 'node:22-slim',
     packageSpec: 'express, zod, node:sqlite',
     contractName: 'AssessmentExecutionContract',
-    localStatusDetail: 'Operational locally for job orchestration, SQLite storage, and local demo validation.',
+    localStatusDetail: 'Phase 4A offline native engine operational against bundled local_demo synthetic targets only (no external model calls).',
     externalDeploymentNote: 'Deploy with PostgreSQL in hosted multi-user environments.',
   },
   {

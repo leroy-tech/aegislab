@@ -25,8 +25,13 @@ import {
   evaluateCicdGate,
   summarizeOperationsCounts,
 } from '../../src/utils/operationsLifecycle';
-import { appendServerAuditLog, getJobById } from './jobManager';
-import { listFindings } from './remediationService';
+import {
+  appendServerAuditLog,
+  getJobById,
+  normalizeRequiredIdentity,
+  normalizeRequiredWorkspaceId,
+} from './jobManager';
+import { listFindings, VERIFIED_FINDING_WORKSPACE_SQL } from './remediationService';
 
 // ---------- Helper Utilities ----------
 
@@ -39,15 +44,25 @@ function parseJsonArray<T>(raw: unknown): T[] {
   }
 }
 
-function getAuditRows(db: DatabaseSync, action: string, resourceType: string, resourceId: string) {
+function getAuditRows(
+  db: DatabaseSync,
+  action: string,
+  resourceType: string,
+  resourceId: string,
+  workspaceId: string | null | undefined,
+) {
+  const normalizedWorkspaceId = normalizeRequiredWorkspaceId(workspaceId);
+  if (!normalizedWorkspaceId) {
+    return [];
+  }
   return db
     .prepare(
       `SELECT id, actor, details, created_at
        FROM audit_logs
-       WHERE action = ? AND resource_type = ? AND resource_id = ?
+       WHERE action = ? AND resource_type = ? AND resource_id = ? AND workspace_id = ?
        ORDER BY created_at DESC`,
     )
-    .all(action, resourceType, resourceId) as Array<{
+    .all(action, resourceType, resourceId, normalizedWorkspaceId) as Array<{
     id: string;
     actor: string;
     details: string;
@@ -79,7 +94,8 @@ export function linkSentinelCaseFinding(
   db: DatabaseSync,
   input: { caseId: string; findingId: string; linkedBy: string },
 ): void {
-  if (!input.linkedBy || !input.linkedBy.trim()) {
+  const linkedBy = normalizeRequiredIdentity(input.linkedBy);
+  if (!linkedBy) {
     throw new WorkspaceInvariantError(400, 'ACTOR_REQUIRED', 'Explicit linkedBy actor is required.');
   }
   const caseRow = db
@@ -90,7 +106,7 @@ export function linkSentinelCaseFinding(
   }
   const findingRow = db
     .prepare(
-      `SELECT f.id, COALESCE(j.workspace_id, t.workspace_id) AS workspace_id
+      `SELECT f.id, ${VERIFIED_FINDING_WORKSPACE_SQL} AS workspace_id
        FROM findings f
        LEFT JOIN assessment_jobs j ON j.id = f.job_id
        LEFT JOIN targets t ON t.id = f.target_id
@@ -100,11 +116,9 @@ export function linkSentinelCaseFinding(
   if (!findingRow) {
     throw new WorkspaceInvariantError(404, 'FINDING_NOT_FOUND', 'Referenced finding not found.');
   }
-  if (
-    !caseRow.workspace_id ||
-    !findingRow.workspace_id ||
-    findingRow.workspace_id !== caseRow.workspace_id
-  ) {
+  const caseWorkspaceId = normalizeRequiredWorkspaceId(caseRow.workspace_id);
+  const findingWorkspaceId = normalizeRequiredWorkspaceId(findingRow.workspace_id);
+  if (!caseWorkspaceId || !findingWorkspaceId || findingWorkspaceId !== caseWorkspaceId) {
     throw new WorkspaceInvariantError(
       403,
       'WORKSPACE_FORBIDDEN',
@@ -119,7 +133,7 @@ export function linkSentinelCaseFinding(
     `scf-${randomUUID().slice(0, 8)}`,
     input.caseId,
     input.findingId,
-    input.linkedBy.trim(),
+    linkedBy,
     new Date().toISOString(),
   );
 }
@@ -128,7 +142,13 @@ function collectSentinelLinkedFindingIds(
   db: DatabaseSync,
   caseId: string,
   primaryFindingId: string | null,
+  caseWorkspaceId: string | null | undefined,
 ): string[] {
+  const normalizedCaseWs = normalizeRequiredWorkspaceId(caseWorkspaceId);
+  if (!normalizedCaseWs) {
+    return [];
+  }
+
   const ids = new Set<string>();
   if (primaryFindingId) ids.add(primaryFindingId);
 
@@ -139,8 +159,14 @@ function collectSentinelLinkedFindingIds(
     ids.add(String(row.finding_id));
   }
 
-  // Fallback compatibility for any pre-004 audit-only finding links.
-  const linkLogs = getAuditRows(db, 'sentinel_finding_linked', 'sentinel_case', caseId);
+  // Fallback compatibility for any pre-004 audit-only finding links, strictly scoped to verified workspace.
+  const linkLogs = getAuditRows(
+    db,
+    'sentinel_finding_linked',
+    'sentinel_case',
+    caseId,
+    normalizedCaseWs,
+  );
   for (const row of linkLogs) {
     const match = row.details.match(/findingId=([^\s;]+)/);
     if (match?.[1]) ids.add(match[1]);
@@ -154,13 +180,18 @@ function mapSentinelCaseRow(
   includeLinkedDetails = false,
 ): SentinelCaseRecord {
   const id = String(row.id);
-  const caseWorkspaceId = String(row.workspace_id);
+  const caseWorkspaceId = normalizeRequiredWorkspaceId(row.workspace_id);
   const primaryFindingId = row.linked_finding_id ? String(row.linked_finding_id) : null;
-  const candidateFindingIds = collectSentinelLinkedFindingIds(db, id, primaryFindingId);
+  const candidateFindingIds = collectSentinelLinkedFindingIds(
+    db,
+    id,
+    primaryFindingId,
+    caseWorkspaceId,
+  );
 
-  let linkedFindingIds = candidateFindingIds;
+  let linkedFindingIds: string[] = [];
   let linkedFindings: SentinelCaseRecord['linkedFindings'];
-  if (candidateFindingIds.length > 0) {
+  if (caseWorkspaceId && candidateFindingIds.length > 0) {
     const placeholders = candidateFindingIds.map(() => '?').join(', ');
     const foundRows = db
       .prepare(
@@ -169,7 +200,7 @@ function mapSentinelCaseRow(
          LEFT JOIN assessment_jobs j ON j.id = f.job_id
          LEFT JOIN targets t ON t.id = f.target_id
          WHERE f.id IN (${placeholders})
-           AND COALESCE(j.workspace_id, t.workspace_id) = ?`,
+           AND ${VERIFIED_FINDING_WORKSPACE_SQL} = ?`,
       )
       .all(...candidateFindingIds, caseWorkspaceId) as Array<Record<string, unknown>>;
     linkedFindingIds = foundRows.map((fr) => String(fr.id));
@@ -187,16 +218,23 @@ function mapSentinelCaseRow(
     linkedFindings = [];
   }
 
+  // Derive singular linkedFindingId strictly from workspace-filtered linkedFindingIds
+  // so legacy or cross-workspace raw column references are never exposed.
+  const safeLinkedFindingId =
+    primaryFindingId && linkedFindingIds.includes(primaryFindingId)
+      ? primaryFindingId
+      : linkedFindingIds[0] ?? null;
+
   return {
     id,
-    workspaceId: String(row.workspace_id),
+    workspaceId: caseWorkspaceId ?? '',
     title: String(row.title),
     severity: String(row.severity) as RiskSeverity,
     status: String(row.status) as SentinelCaseStatus,
     assignee: String(row.assignee),
     sourceEngine: String(row.source_engine) as EngineId,
     summary: String(row.summary),
-    linkedFindingId: primaryFindingId,
+    linkedFindingId: safeLinkedFindingId,
     linkedFindingIds,
     linkedFindings,
     provenance: String(row.provenance) as 'demonstration' | 'backend_persisted',
@@ -254,16 +292,39 @@ export function appendSentinelTimelineEntry(
   caseId: string,
   entry: { actor: string; event: string; workspaceId?: string | null },
 ): SentinelCaseRecord | null {
+  const actor = normalizeRequiredIdentity(entry.actor);
+  if (!actor) {
+    throw new WorkspaceInvariantError(400, 'ACTOR_REQUIRED', 'Explicit non-empty actor is required.');
+  }
   const existingRow = db
     .prepare('SELECT timeline_json, workspace_id FROM sentinel_cases WHERE id = ?')
-    .get(caseId) as { timeline_json: string; workspace_id: string } | undefined;
+    .get(caseId) as { timeline_json: string; workspace_id: string | null } | undefined;
   if (!existingRow) return null;
+
+  const caseWorkspaceId = normalizeRequiredWorkspaceId(existingRow.workspace_id);
+  if (!caseWorkspaceId) {
+    throw new WorkspaceInvariantError(
+      403,
+      'WORKSPACE_FORBIDDEN',
+      'Sentinel case must belong to a valid non-empty workspace.',
+    );
+  }
+  if (entry.workspaceId !== undefined && entry.workspaceId !== null) {
+    const providedWorkspaceId = normalizeRequiredWorkspaceId(entry.workspaceId);
+    if (!providedWorkspaceId || providedWorkspaceId !== caseWorkspaceId) {
+      throw new WorkspaceInvariantError(
+        403,
+        'WORKSPACE_FORBIDDEN',
+        'Forbidden: provided workspaceId does not match the Sentinel case workspace.',
+      );
+    }
+  }
 
   const timeline = parseJsonArray<{ timestamp: string; actor: string; event: string }>(
     existingRow.timeline_json,
   );
   const now = new Date().toISOString();
-  timeline.push({ timestamp: now, actor: entry.actor, event: entry.event });
+  timeline.push({ timestamp: now, actor, event: entry.event });
 
   db.prepare('UPDATE sentinel_cases SET timeline_json = ?, updated_at = ? WHERE id = ?').run(
     JSON.stringify(timeline),
@@ -271,9 +332,10 @@ export function appendSentinelTimelineEntry(
     caseId,
   );
 
+  // Authoritative workspace attribution always comes from the persisted Sentinel case.
   appendServerAuditLog(db, {
-    workspaceId: entry.workspaceId ?? existingRow.workspace_id,
-    actor: entry.actor,
+    workspaceId: caseWorkspaceId,
+    actor,
     action: 'sentinel_timeline_appended',
     resourceType: 'sentinel_case',
     resourceId: caseId,
@@ -296,29 +358,45 @@ export function appendResearchExperimentNote(
   db: DatabaseSync,
   input: { experimentId: string; author: string; note: string; workspaceId?: string | null },
 ): ResearchExperimentNote {
+  const author = normalizeRequiredIdentity(input.author);
+  if (!author) {
+    throw new WorkspaceInvariantError(400, 'ACTOR_REQUIRED', 'Explicit non-empty author is required.');
+  }
   const expRow = db
     .prepare('SELECT id, workspace_id FROM research_experiments WHERE id = ?')
-    .get(input.experimentId) as { id: string; workspace_id: string } | undefined;
+    .get(input.experimentId) as { id: string; workspace_id: string | null } | undefined;
   if (!expRow) {
     throw new WorkspaceInvariantError(404, 'EXPERIMENT_NOT_FOUND', 'Research experiment not found.');
   }
-  if (input.workspaceId && input.workspaceId !== expRow.workspace_id) {
+  const expWorkspaceId = normalizeRequiredWorkspaceId(expRow.workspace_id);
+  if (!expWorkspaceId) {
     throw new WorkspaceInvariantError(
       403,
       'WORKSPACE_FORBIDDEN',
-      'Forbidden: experiment note workspace does not match experiment workspace.',
+      'Research experiment must belong to a valid non-empty workspace.',
     );
+  }
+  if (input.workspaceId !== undefined && input.workspaceId !== null) {
+    const providedWorkspaceId = normalizeRequiredWorkspaceId(input.workspaceId);
+    if (!providedWorkspaceId || providedWorkspaceId !== expWorkspaceId) {
+      throw new WorkspaceInvariantError(
+        403,
+        'WORKSPACE_FORBIDDEN',
+        'Forbidden: experiment note workspace must be non-empty and match experiment workspace.',
+      );
+    }
   }
   const id = `RN-${randomUUID().slice(0, 8).toUpperCase()}`;
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO research_experiment_notes (id, experiment_id, author, note, created_at)
      VALUES (?, ?, ?, ?, ?)`,
-  ).run(id, input.experimentId, input.author, input.note, now);
+  ).run(id, input.experimentId, author, input.note, now);
 
+  // Authoritative workspace attribution always comes from the persisted experiment.
   appendServerAuditLog(db, {
-    workspaceId: expRow.workspace_id,
-    actor: input.author,
+    workspaceId: expWorkspaceId,
+    actor: author,
     action: 'research_experiment_note',
     resourceType: 'research_experiment',
     resourceId: input.experimentId,
@@ -333,7 +411,7 @@ export function appendResearchExperimentNote(
   return {
     id,
     experimentId: input.experimentId,
-    author: input.author,
+    author,
     note: input.note,
     createdAt: now,
   };
@@ -343,7 +421,8 @@ export function linkResearchExperimentJob(
   db: DatabaseSync,
   input: { experimentId: string; jobId: string; linkedBy: string },
 ): void {
-  if (!input.linkedBy || !input.linkedBy.trim()) {
+  const linkedBy = normalizeRequiredIdentity(input.linkedBy);
+  if (!linkedBy) {
     throw new WorkspaceInvariantError(400, 'ACTOR_REQUIRED', 'Explicit linkedBy actor is required.');
   }
   const expRow = db
@@ -358,7 +437,9 @@ export function linkResearchExperimentJob(
   if (!jobRow) {
     throw new WorkspaceInvariantError(404, 'JOB_NOT_FOUND', 'Referenced assessment job not found.');
   }
-  if (!expRow.workspace_id || !jobRow.workspace_id || jobRow.workspace_id !== expRow.workspace_id) {
+  const expWorkspaceId = normalizeRequiredWorkspaceId(expRow.workspace_id);
+  const jobWorkspaceId = normalizeRequiredWorkspaceId(jobRow.workspace_id);
+  if (!expWorkspaceId || !jobWorkspaceId || jobWorkspaceId !== expWorkspaceId) {
     throw new WorkspaceInvariantError(
       403,
       'WORKSPACE_FORBIDDEN',
@@ -373,12 +454,40 @@ export function linkResearchExperimentJob(
     `rej-${randomUUID().slice(0, 8)}`,
     input.experimentId,
     input.jobId,
-    input.linkedBy.trim(),
+    linkedBy,
     new Date().toISOString(),
   );
 }
 
-function getExperimentNotes(db: DatabaseSync, experimentId: string): ResearchExperimentNote[] {
+function verifyExperimentWorkspace(
+  db: DatabaseSync,
+  experimentId: string,
+  workspaceId: string | null | undefined,
+): string | null {
+  const normalizedWs = normalizeRequiredWorkspaceId(workspaceId);
+  if (!normalizedWs) {
+    return null;
+  }
+  const expRow = db
+    .prepare('SELECT workspace_id FROM research_experiments WHERE id = ?')
+    .get(experimentId) as { workspace_id: string | null } | undefined;
+  const persistedWs = expRow ? normalizeRequiredWorkspaceId(expRow.workspace_id) : null;
+  if (!persistedWs || persistedWs !== normalizedWs) {
+    return null;
+  }
+  return persistedWs;
+}
+
+function getExperimentNotes(
+  db: DatabaseSync,
+  experimentId: string,
+  workspaceId: string | null | undefined,
+): ResearchExperimentNote[] {
+  const verifiedWs = verifyExperimentWorkspace(db, experimentId, workspaceId);
+  if (!verifiedWs) {
+    return [];
+  }
+
   const relRows = db
     .prepare(
       `SELECT id, experiment_id, author, note, created_at
@@ -401,7 +510,13 @@ function getExperimentNotes(db: DatabaseSync, experimentId: string): ResearchExp
     notes.map((n) => `${n.author}|${n.note}|${n.createdAt.slice(0, 19)}`),
   );
 
-  for (const row of getAuditRows(db, 'research_experiment_note', 'research_experiment', experimentId)) {
+  for (const row of getAuditRows(
+    db,
+    'research_experiment_note',
+    'research_experiment',
+    experimentId,
+    verifiedWs,
+  )) {
     const fp = `${row.actor}|${row.details}|${row.created_at.slice(0, 19)}`;
     if (seenIds.has(row.id) || seenFingerprints.has(fp)) continue;
     notes.push({
@@ -416,7 +531,16 @@ function getExperimentNotes(db: DatabaseSync, experimentId: string): ResearchExp
   return notes.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-function getExperimentLinkedJobIds(db: DatabaseSync, experimentId: string): string[] {
+function getExperimentLinkedJobIds(
+  db: DatabaseSync,
+  experimentId: string,
+  workspaceId: string | null | undefined,
+): string[] {
+  const verifiedWs = verifyExperimentWorkspace(db, experimentId, workspaceId);
+  if (!verifiedWs) {
+    return [];
+  }
+
   const ids = new Set<string>();
   const relRows = db
     .prepare('SELECT job_id FROM research_experiment_jobs WHERE experiment_id = ? ORDER BY created_at DESC')
@@ -425,7 +549,13 @@ function getExperimentLinkedJobIds(db: DatabaseSync, experimentId: string): stri
     ids.add(String(row.job_id));
   }
 
-  const rows = getAuditRows(db, 'research_experiment_job_linked', 'research_experiment', experimentId);
+  const rows = getAuditRows(
+    db,
+    'research_experiment_job_linked',
+    'research_experiment',
+    experimentId,
+    verifiedWs,
+  );
   for (const row of rows) {
     const match = row.details.match(/jobId=([^\s;]+)/);
     if (match?.[1]) ids.add(match[1]);
@@ -439,12 +569,13 @@ function mapResearchRow(
   includeDetails = false,
 ): ResearchExperimentRecord {
   const id = String(row.id);
-  const expWorkspaceId = String(row.workspace_id);
-  const candidateJobIds = includeDetails ? getExperimentLinkedJobIds(db, id) : [];
+  const expWorkspaceId = normalizeRequiredWorkspaceId(row.workspace_id);
+  const candidateJobIds =
+    includeDetails && expWorkspaceId ? getExperimentLinkedJobIds(db, id, expWorkspaceId) : [];
   let linkedJobIds: string[] = [];
   let linkedJobs: ResearchExperimentRecord['linkedJobs'];
 
-  if (includeDetails && candidateJobIds.length > 0) {
+  if (includeDetails && expWorkspaceId && candidateJobIds.length > 0) {
     const matchedJobs = candidateJobIds
       .map((jid) => getJobById(db, jid))
       .filter((job): job is AssessmentJobRecord => Boolean(job) && job!.workspaceId === expWorkspaceId);
@@ -476,7 +607,7 @@ function mapResearchRow(
 
   return {
     id,
-    workspaceId: String(row.workspace_id),
+    workspaceId: expWorkspaceId ?? '',
     title: String(row.title),
     hypothesis: String(row.hypothesis),
     targetCategory: String(row.target_category),
@@ -486,7 +617,11 @@ function mapResearchRow(
     datasetSha256: row.dataset_sha256 ? String(row.dataset_sha256) : null,
     datasetMetadata,
     provenance: String(row.provenance) as 'demonstration' | 'backend_persisted',
-    notes: includeDetails ? getExperimentNotes(db, id) : undefined,
+    notes: includeDetails
+      ? expWorkspaceId
+        ? getExperimentNotes(db, id, expWorkspaceId)
+        : []
+      : undefined,
     linkedJobIds: includeDetails ? linkedJobIds : undefined,
     linkedJobs,
     createdAt: String(row.created_at),
@@ -502,10 +637,13 @@ export function listResearchExperiments(
   const params: Array<string> = [];
 
   if (Array.isArray(filters.workspaceIds)) {
-    if (filters.workspaceIds.length === 0) return [];
-    const placeholders = filters.workspaceIds.map(() => '?').join(', ');
+    const validWs = filters.workspaceIds
+      .map((ws) => normalizeRequiredWorkspaceId(ws))
+      .filter((ws): ws is string => Boolean(ws));
+    if (validWs.length === 0) return [];
+    const placeholders = validWs.map(() => '?').join(', ');
     clauses.push(`workspace_id IN (${placeholders})`);
-    params.push(...filters.workspaceIds);
+    params.push(...validWs);
   }
   if (filters.status) {
     clauses.push('status = ?');
@@ -576,10 +714,25 @@ export function listCicdPolicies(
   return rows.map(mapCicdPolicyRow);
 }
 
-export function getCicdPolicyById(db: DatabaseSync, id: string): CicdPolicyRecord | null {
-  const row = db.prepare('SELECT * FROM cicd_policies WHERE id = ?').get(id) as
-    | Record<string, unknown>
-    | undefined;
+export function getCicdPolicyById(
+  db: DatabaseSync,
+  id: string,
+  options?: { workspaceIds?: string[] | null },
+): CicdPolicyRecord | null {
+  const clauses = ['id = ?'];
+  const params: string[] = [id];
+  if (Array.isArray(options?.workspaceIds)) {
+    const validWs = options.workspaceIds
+      .map((ws) => normalizeRequiredWorkspaceId(ws))
+      .filter((ws): ws is string => Boolean(ws));
+    if (validWs.length === 0) return null;
+    const placeholders = validWs.map(() => '?').join(', ');
+    clauses.push(`workspace_id IN (${placeholders})`);
+    params.push(...validWs);
+  }
+  const row = db
+    .prepare(`SELECT * FROM cicd_policies WHERE ${clauses.join(' AND ')}`)
+    .get(...params) as Record<string, unknown> | undefined;
   return row ? mapCicdPolicyRow(row) : null;
 }
 
@@ -595,10 +748,13 @@ export function listCicdWebhookEvents(
     params.push(policyId);
   }
   if (Array.isArray(options?.workspaceIds)) {
-    if (options.workspaceIds.length === 0) return [];
-    const placeholders = options.workspaceIds.map(() => '?').join(', ');
-    clauses.push(`p.workspace_id IN (${placeholders})`);
-    params.push(...options.workspaceIds);
+    const validWs = options.workspaceIds
+      .map((ws) => normalizeRequiredWorkspaceId(ws))
+      .filter((ws): ws is string => Boolean(ws));
+    if (validWs.length === 0) return [];
+    const placeholders = validWs.map(() => '?').join(', ');
+    clauses.push(`CASE WHEN e.workspace_id IS NOT NULL THEN e.workspace_id ELSE p.workspace_id END IN (${placeholders})`);
+    params.push(...validWs);
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const sql = `SELECT e.*, p.name AS policy_name
@@ -663,11 +819,63 @@ export function isSqliteUniqueConstraintError(error: unknown): boolean {
 
 export type AtomicCicdEventResult =
   | { status: 'created'; event: CicdWebhookEventRecord }
-  | { status: 'duplicate'; existingEventId: string | null };
+  | {
+      status: 'duplicate';
+      sameWorkspace: boolean;
+      existingEventId: string | null;
+    };
+
+function resolveDuplicateCicdOutcome(
+  db: DatabaseSync,
+  params: {
+    idempotencyKey: string;
+    policyWorkspaceId: string;
+    actor: string;
+    duplicateAuditAction?: string;
+    concurrent: boolean;
+  },
+): AtomicCicdEventResult {
+  const existing = db
+    .prepare(
+      `SELECT id, workspace_id
+       FROM cicd_webhook_events
+       WHERE workspace_id = ? AND idempotency_key = ?`,
+    )
+    .get(params.policyWorkspaceId, params.idempotencyKey) as
+    | { id: string; workspace_id: string | null }
+    | undefined;
+
+  const existingWorkspaceId = existing ? normalizeRequiredWorkspaceId(existing.workspace_id) : null;
+  const sameWorkspace = Boolean(existing && existingWorkspaceId && existingWorkspaceId === params.policyWorkspaceId);
+
+  if (params.duplicateAuditAction) {
+    const prefix = params.concurrent ? 'Rejected concurrent duplicate event' : 'Rejected duplicate event';
+    appendServerAuditLog(db, {
+      workspaceId: params.policyWorkspaceId,
+      actor: params.actor,
+      action: params.duplicateAuditAction,
+      resourceType: 'cicd_webhook_event',
+      resourceId: sameWorkspace && existing ? existing.id : 'idempotency_conflict',
+      details:
+        sameWorkspace && existing
+          ? `${prefix} with existing idempotency key (existing event ${existing.id}).`
+          : `${prefix}: request could not be recorded with the supplied idempotency key.`,
+    });
+  }
+
+  // Never disclose another workspace's event ID through return value, response, or audit log.
+  return {
+    status: 'duplicate',
+    sameWorkspace,
+    existingEventId: sameWorkspace && existing ? existing.id : null,
+  };
+}
 
 /**
  * Atomically checks idempotency and inserts a CI/CD event inside BEGIN IMMEDIATE.
  * Catches unique-constraint races so concurrent duplicates always return status='duplicate'.
+ * Enforces workspace-scoped uniqueness UNIQUE(workspace_id, idempotency_key) and never
+ * discloses cross-workspace event identifiers.
  */
 export function recordCicdEventAtomic(
   db: DatabaseSync,
@@ -679,14 +887,19 @@ export function recordCicdEventAtomic(
     decision: CicdDecision;
     details: string;
     actor: string;
+    source?: 'local_evaluation' | 'local_event' | 'external_webhook';
+    requireEnabledPolicy?: boolean;
     auditAction?: string;
     duplicateAuditAction?: string;
   },
 ): AtomicCicdEventResult {
-  const id = `EVT-${randomUUID().slice(0, 8).toUpperCase()}`;
-  const now = new Date().toISOString();
+  const actorLabel = normalizeRequiredIdentity(input.actor);
+  if (!actorLabel) {
+    throw new WorkspaceInvariantError(400, 'ACTOR_REQUIRED', 'Explicit non-empty actor is required.');
+  }
 
-  if (!input.policy.workspaceId || !input.policy.workspaceId.trim()) {
+  const policyWorkspaceId = normalizeRequiredWorkspaceId(input.policy.workspaceId);
+  if (!policyWorkspaceId) {
     throw new WorkspaceInvariantError(
       403,
       'WORKSPACE_FORBIDDEN',
@@ -694,32 +907,54 @@ export function recordCicdEventAtomic(
     );
   }
 
+  const enforceEnabled =
+    Boolean(input.requireEnabledPolicy) || input.source === 'external_webhook';
+  if (enforceEnabled && !input.policy.enabled) {
+    appendServerAuditLog(db, {
+      workspaceId: policyWorkspaceId,
+      actor: actorLabel,
+      action:
+        input.source === 'external_webhook'
+          ? 'cicd_external_webhook_rejected'
+          : 'cicd_event_rejected',
+      resourceType: 'cicd_policy',
+      resourceId: input.policy.id,
+      details: `Rejected event targeting disabled policy "${input.policy.name}".`,
+    });
+    throw new WorkspaceInvariantError(
+      409,
+      'POLICY_DISABLED',
+      `CI/CD policy "${input.policy.name}" is disabled and cannot accept this event.`,
+    );
+  }
+
+  const id = `EVT-${randomUUID().slice(0, 8).toUpperCase()}`;
+  const now = new Date().toISOString();
+
   db.exec('BEGIN IMMEDIATE');
   try {
     const dup = db
-      .prepare('SELECT id FROM cicd_webhook_events WHERE idempotency_key = ?')
-      .get(input.idempotencyKey) as { id: string } | undefined;
+      .prepare('SELECT id FROM cicd_webhook_events WHERE workspace_id = ? AND idempotency_key = ?')
+      .get(policyWorkspaceId, input.idempotencyKey) as { id: string } | undefined;
     if (dup) {
-      if (input.duplicateAuditAction) {
-        appendServerAuditLog(db, {
-          workspaceId: input.policy.workspaceId,
-          actor: input.actor,
-          action: input.duplicateAuditAction,
-          resourceType: 'cicd_webhook_event',
-          resourceId: dup.id,
-          details: `Rejected duplicate event with existing idempotency key (existing event ${dup.id}).`,
-        });
-      }
+      const outcome = resolveDuplicateCicdOutcome(db, {
+        idempotencyKey: input.idempotencyKey,
+        policyWorkspaceId,
+        actor: actorLabel,
+        duplicateAuditAction: input.duplicateAuditAction,
+        concurrent: false,
+      });
       db.exec('COMMIT');
-      return { status: 'duplicate', existingEventId: dup.id };
+      return outcome;
     }
 
     db.prepare(
       `INSERT INTO cicd_webhook_events (
-         id, policy_id, event_type, idempotency_key, payload_sha256, decision, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         id, workspace_id, policy_id, event_type, idempotency_key, payload_sha256, decision, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
+      policyWorkspaceId,
       input.policy.id,
       input.eventType,
       input.idempotencyKey,
@@ -729,8 +964,8 @@ export function recordCicdEventAtomic(
     );
 
     appendServerAuditLog(db, {
-      workspaceId: input.policy.workspaceId,
-      actor: input.actor,
+      workspaceId: policyWorkspaceId,
+      actor: actorLabel,
       action: input.auditAction ?? 'cicd_local_event_recorded',
       resourceType: 'cicd_webhook_event',
       resourceId: id,
@@ -758,20 +993,13 @@ export function recordCicdEventAtomic(
       // Ignore rollback error if transaction already closed.
     }
     if (isSqliteUniqueConstraintError(error)) {
-      const existing = db
-        .prepare('SELECT id FROM cicd_webhook_events WHERE idempotency_key = ?')
-        .get(input.idempotencyKey) as { id: string } | undefined;
-      if (input.duplicateAuditAction) {
-        appendServerAuditLog(db, {
-          workspaceId: input.policy.workspaceId,
-          actor: input.actor,
-          action: input.duplicateAuditAction,
-          resourceType: 'cicd_webhook_event',
-          resourceId: existing?.id ?? 'unknown',
-          details: `Rejected concurrent duplicate event with existing idempotency key (existing event ${existing?.id ?? 'unknown'}).`,
-        });
-      }
-      return { status: 'duplicate', existingEventId: existing?.id ?? null };
+      return resolveDuplicateCicdOutcome(db, {
+        idempotencyKey: input.idempotencyKey,
+        policyWorkspaceId,
+        actor: actorLabel,
+        duplicateAuditAction: input.duplicateAuditAction,
+        concurrent: true,
+      });
     }
     throw error;
   }
@@ -788,14 +1016,26 @@ export function recordLocalCicdEvent(
     details: string;
     actor?: string;
     auditAction?: string;
+    duplicateAuditAction?: string;
   },
 ): CicdWebhookEventRecord {
+  const actorLabel =
+    input.actor === undefined ? 'unauthenticated-local-preview' : normalizeRequiredIdentity(input.actor);
+  if (!actorLabel) {
+    throw new WorkspaceInvariantError(400, 'ACTOR_REQUIRED', 'Explicit non-empty actor is required.');
+  }
   const result = recordCicdEventAtomic(db, {
     ...input,
-    actor: input.actor ?? 'unauthenticated-local-preview',
+    actor: actorLabel,
+    source: 'local_event',
+    duplicateAuditAction: input.duplicateAuditAction ?? 'cicd_local_event_replayed',
   });
   if (result.status === 'duplicate') {
-    throw new Error(`DUPLICATE_EVENT:${result.existingEventId ?? ''}`);
+    throw new Error(
+      result.sameWorkspace && result.existingEventId
+        ? `DUPLICATE_EVENT:${result.existingEventId}`
+        : 'DUPLICATE_EVENT:',
+    );
   }
   return result.event;
 }
@@ -824,7 +1064,7 @@ function buildGovernanceEvidenceScopeClause(
   // For findingless evidence, require explicit matching l.workspace_id (NULL = global/admin-only).
   return {
     sql: `AND (
-      (l.finding_id IS NOT NULL AND COALESCE(j.workspace_id, t.workspace_id) IN (${placeholders}))
+      (l.finding_id IS NOT NULL AND ${VERIFIED_FINDING_WORKSPACE_SQL} IN (${placeholders}))
       OR
       (l.finding_id IS NULL AND l.workspace_id IN (${placeholders}))
     )`,
@@ -846,7 +1086,7 @@ function getEvidenceLinksForControl(
     .prepare(
       `SELECT l.*,
               CASE
-                WHEN l.finding_id IS NOT NULL THEN COALESCE(j.workspace_id, t.workspace_id)
+                WHEN l.finding_id IS NOT NULL THEN ${VERIFIED_FINDING_WORKSPACE_SQL}
                 ELSE l.workspace_id
               END AS resolved_workspace_id,
               f.title AS finding_title,
@@ -989,8 +1229,8 @@ export function getPhase2COperationsSummary(
         .prepare(
           `SELECT COUNT(*) AS count
            FROM cicd_webhook_events e
-           JOIN cicd_policies p ON p.id = e.policy_id
-           WHERE p.workspace_id IN (${placeholders})`,
+           LEFT JOIN cicd_policies p ON p.id = e.policy_id
+           WHERE CASE WHEN e.workspace_id IS NOT NULL THEN e.workspace_id ELSE p.workspace_id END IN (${placeholders})`,
         )
         .get(...wsIds) as { count: number };
       cicdEventsCount = row.count;

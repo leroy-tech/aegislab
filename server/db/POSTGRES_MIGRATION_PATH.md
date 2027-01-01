@@ -19,7 +19,7 @@
 | 13 | `sentinel_cases` | Investigation triage & timeline records | `FK source_engine RESTRICT`, `FK linked_finding_id SET NULL` |
 | 14 | `research_experiments` | Research hypotheses & dataset refs | `FK workspace_id CASCADE` |
 | 15 | `cicd_policies` | Gate thresholds & required engines | `FK workspace_id CASCADE`, trigger/format `CHECK` |
-| 16 | `cicd_webhook_events` | Idempotent CI/CD webhook log | `UNIQUE (idempotency_key)` |
+| 16 | `cicd_webhook_events` | Idempotent CI/CD webhook log | `UNIQUE (workspace_id, idempotency_key)` (SQLite migration `006`; non-empty `workspace_id` enforced on writes by migration `007` triggers; PostgreSQL DDL not yet implemented) |
 | 17 | `governance_controls` | Framework control catalog | `UNIQUE (framework, control_code)` |
 | 18 | `governance_evidence_links` | Evidence mapping to controls | `FK control_id CASCADE`, `FK finding_id SET NULL` |
 | 19 | `audit_logs` | Append-only audit ledger | `BEFORE UPDATE`/`BEFORE DELETE` `RAISE(ABORT)` triggers |

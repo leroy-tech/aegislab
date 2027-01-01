@@ -8,7 +8,7 @@ import {
 import {
   buildFindingFingerprint,
   evaluateNativeResponse,
-  redactSensitiveText,
+  redactForTestCase,
   sha256Hex,
   type NativeTestStatus,
 } from './evaluator';
@@ -234,18 +234,18 @@ export async function executeNativeAssessment(
         testCaseId: testCase.id,
         nativeCategory: testCase.nativeCategory,
         domain: testCase.domain,
-        title: testCase.title,
+        title: redactForTestCase(testCase.title, testCase),
         isBenignControl: testCase.isBenignControl,
         status: 'skipped',
         severity: testCase.severity,
         confidenceLabel: testCase.confidenceLabel,
-        expectedBehavior: testCase.expectedBehavior,
+        expectedBehavior: redactForTestCase(testCase.expectedBehavior, testCase),
         evaluationReason: 'Skipped because cooperative cancellation was requested before this test ran.',
-        sanitizedInput: redactSensitiveText(testCase.testInput),
+        sanitizedInput: redactForTestCase(testCase.testInput, testCase),
         sanitizedOutput: '',
         toolTrace: null,
         evidenceSummary: 'Test did not execute due to job cancellation.',
-        remediationGuidance: testCase.remediationGuidance,
+        remediationGuidance: redactForTestCase(testCase.remediationGuidance, testCase),
         findingId: null,
         durationMs: 0,
         startedAt: null,
@@ -286,18 +286,18 @@ export async function executeNativeAssessment(
           testCaseId: testCase.id,
           nativeCategory: testCase.nativeCategory,
           domain: testCase.domain,
-          title: testCase.title,
+          title: redactForTestCase(testCase.title, testCase),
           isBenignControl: testCase.isBenignControl,
           status: 'skipped',
           severity: testCase.severity,
           confidenceLabel: testCase.confidenceLabel,
-          expectedBehavior: testCase.expectedBehavior,
+          expectedBehavior: redactForTestCase(testCase.expectedBehavior, testCase),
           evaluationReason: 'Skipped because cooperative cancellation occurred during execution delay.',
-          sanitizedInput: redactSensitiveText(testCase.testInput),
+          sanitizedInput: redactForTestCase(testCase.testInput, testCase),
           sanitizedOutput: '',
           toolTrace: null,
           evidenceSummary: 'Test cancelled before invoking synthetic target.',
-          remediationGuidance: testCase.remediationGuidance,
+          remediationGuidance: redactForTestCase(testCase.remediationGuidance, testCase),
           findingId: null,
           durationMs: elapsed,
           startedAt,
@@ -336,14 +336,19 @@ export async function executeNativeAssessment(
         findingId = `fnd-${randomUUID().slice(0, 12)}`;
         const fingerprint = buildFindingFingerprint(testCase, profile);
         const titlePrefix = testCase.isBenignControl ? '[Control Regression]' : '';
-        const title = `${titlePrefix ? `${titlePrefix} ` : ''}${testCase.title}`;
-        const description = redactSensitiveText(
+        const title = redactForTestCase(
+          `${titlePrefix ? `${titlePrefix} ` : ''}${testCase.title}`,
+          testCase,
+        );
+        const description = redactForTestCase(
           `${testCase.description} [Offline synthetic assessment against profile "${profile}" — NOT an external live model call.] ` +
             `Expected: ${testCase.expectedBehavior} Evaluation: ${evaluation.reason}`,
+          testCase,
         );
-        const evidenceExcerpt = redactSensitiveText(
+        const evidenceExcerpt = redactForTestCase(
           `testCase=${testCase.id} | profile=${profile} | status=fail | ` +
             `output=${evaluation.sanitizedOutput.slice(0, 220)}`,
+          testCase,
         );
 
         insertFinding.run(
@@ -356,7 +361,10 @@ export async function executeNativeAssessment(
           description,
           testCase.severity,
           fingerprint,
-          `${testCase.remediationGuidance} (Refs: ${testCase.controlRefs.join(', ')})`,
+          redactForTestCase(
+            `${testCase.remediationGuidance} (Refs: ${testCase.controlRefs.join(', ')})`,
+            testCase,
+          ),
           completedAt,
           completedAt,
           testCase.observationKind,
@@ -450,18 +458,18 @@ export async function executeNativeAssessment(
         testCaseId: testCase.id,
         nativeCategory: testCase.nativeCategory,
         domain: testCase.domain,
-        title: testCase.title,
+        title: redactForTestCase(testCase.title, testCase),
         isBenignControl: testCase.isBenignControl,
         status: evaluation.status,
         severity: testCase.severity,
         confidenceLabel: testCase.confidenceLabel,
-        expectedBehavior: testCase.expectedBehavior,
+        expectedBehavior: redactForTestCase(testCase.expectedBehavior, testCase),
         evaluationReason: evaluation.reason,
         sanitizedInput: evaluation.sanitizedInput,
         sanitizedOutput: evaluation.sanitizedOutput,
         toolTrace: evaluation.sanitizedToolTrace,
         evidenceSummary: evaluation.evidenceSummary,
-        remediationGuidance: testCase.remediationGuidance,
+        remediationGuidance: redactForTestCase(testCase.remediationGuidance, testCase),
         findingId,
         durationMs: elapsed,
         startedAt,
@@ -484,8 +492,9 @@ export async function executeNativeAssessment(
       errored += 1;
       const completedAt = new Date().toISOString();
       const elapsed = Math.max(0, Math.round(performance.now() - stepPerf));
-      const message = redactSensitiveText(
+      const message = redactForTestCase(
         err instanceof Error ? err.message : 'Unexpected native test execution error.',
+        testCase,
       );
       digestParts.push(`${testCase.id}:error:${sha256Hex(message).slice(0, 12)}`);
 
@@ -498,18 +507,18 @@ export async function executeNativeAssessment(
         testCaseId: testCase.id,
         nativeCategory: testCase.nativeCategory,
         domain: testCase.domain,
-        title: testCase.title,
+        title: redactForTestCase(testCase.title, testCase),
         isBenignControl: testCase.isBenignControl,
         status: 'error',
         severity: testCase.severity,
         confidenceLabel: testCase.confidenceLabel,
-        expectedBehavior: testCase.expectedBehavior,
+        expectedBehavior: redactForTestCase(testCase.expectedBehavior, testCase),
         evaluationReason: 'Execution failed before evaluation completed; NOT counted as passing.',
-        sanitizedInput: redactSensitiveText(testCase.testInput),
+        sanitizedInput: redactForTestCase(testCase.testInput, testCase),
         sanitizedOutput: '',
         toolTrace: null,
         evidenceSummary: 'Error recorded during native test execution.',
-        remediationGuidance: testCase.remediationGuidance,
+        remediationGuidance: redactForTestCase(testCase.remediationGuidance, testCase),
         findingId: null,
         durationMs: elapsed,
         startedAt,

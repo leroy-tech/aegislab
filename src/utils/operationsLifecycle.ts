@@ -13,6 +13,11 @@ import type {
   SentinelCaseRecord,
   SentinelCaseStatus,
 } from '../types/domain';
+import {
+  formatFindingProvenanceLabel,
+  isLiveVerifiedFinding,
+  isSyntheticFinding,
+} from './provenance';
 
 export const SENTINEL_STATUSES: readonly SentinelCaseStatus[] = [
   'open',
@@ -162,9 +167,12 @@ export function evaluateCicdGate(
       severityMeetsThreshold(f.severity, policy.failSeverityThreshold),
   );
 
-  const verifiedMatching = activeThresholdFindings.filter(
-    (f) => f.provenance === 'engine_verified',
+  const verifiedMatching = activeThresholdFindings.filter((f) => isLiveVerifiedFinding(f));
+  const syntheticMatching = activeThresholdFindings.filter((f) => isSyntheticFinding(f));
+  const unrecordedMatching = activeThresholdFindings.filter(
+    (f) => f.provenance !== 'demonstration' && !isLiveVerifiedFinding(f) && !isSyntheticFinding(f),
   );
+  const demoMatching = activeThresholdFindings.filter((f) => f.provenance === 'demonstration');
 
   const evaluatedEngines: EngineId[] = [];
   const unavailableEngines: EngineId[] = [];
@@ -187,21 +195,45 @@ export function evaluateCicdGate(
   let decision: CicdDecision;
   let reason: string;
 
+  const nonLiveNotes: string[] = [];
+  if (syntheticMatching.length > 0) {
+    nonLiveNotes.push(`${syntheticMatching.length} synthetic fixture finding(s)`);
+  }
+  if (unrecordedMatching.length > 0) {
+    nonLiveNotes.push(`${unrecordedMatching.length} persisted finding(s) with unrecorded execution mode`);
+  }
+  if (demoMatching.length > 0) {
+    nonLiveNotes.push(`${demoMatching.length} demo sample(s)`);
+  }
+  const nonLiveSuffix =
+    nonLiveNotes.length > 0
+      ? ` Additional non-live records meeting threshold (preserved for visibility): ${nonLiveNotes.join(', ')}.`
+      : '';
+
   if (verifiedMatching.length > 0) {
     decision = 'block';
-    reason = `Blocked: ${verifiedMatching.length} engine-verified active finding(s) meet or exceed the "${policy.failSeverityThreshold}" threshold.`;
+    reason = `Blocked: ${verifiedMatching.length} engine-verified live active finding(s) meet or exceed the "${policy.failSeverityThreshold}" threshold.${nonLiveSuffix}`;
   } else if (unavailableEngines.length > 0) {
     decision = 'inconclusive';
     reason = `Inconclusive (external workers unavailable): no completed live run recorded for required engine(s): ${unavailableEngines.join(', ')}.`;
-    if (activeThresholdFindings.length > 0) {
-      reason += ` Note: ${activeThresholdFindings.length} non-live/persisted active finding(s) also meet the threshold.`;
+    if (nonLiveNotes.length > 0) {
+      reason += ` Note: ${nonLiveNotes.join(', ')} also meet the threshold (not classified as engine-verified live findings).`;
     }
-  } else if (activeThresholdFindings.length > 0) {
+  } else if (unrecordedMatching.length > 0) {
     decision = 'block';
-    reason = `Blocked: ${activeThresholdFindings.length} active persisted finding(s) meet or exceed the "${policy.failSeverityThreshold}" threshold.`;
+    reason = `Blocked: ${unrecordedMatching.length} persisted active finding(s) with unrecorded execution mode meet or exceed the "${policy.failSeverityThreshold}" threshold (NOT classified as engine-verified live).`;
+    if (syntheticMatching.length > 0) {
+      reason += ` Also includes ${syntheticMatching.length} synthetic fixture finding(s) preserved for visibility.`;
+    }
+  } else if (syntheticMatching.length > 0) {
+    decision = 'inconclusive';
+    reason = `Inconclusive (synthetic fixture findings only): ${syntheticMatching.length} offline synthetic_fixture active finding(s) meet or exceed the "${policy.failSeverityThreshold}" threshold. Synthetic fixtures are NOT engine-verified live findings and cannot independently trigger an engine-verified gate decision.`;
   } else {
     decision = 'pass';
-    reason = `Passed: all required engine(s) (${evaluatedEngines.join(', ')}) completed live runs with zero active findings at or above "${policy.failSeverityThreshold}".`;
+    reason = `Passed: all required engine(s) (${evaluatedEngines.join(', ')}) completed live runs with zero active engine-verified or unrecorded findings at or above "${policy.failSeverityThreshold}".`;
+    if (demoMatching.length > 0) {
+      reason += ` (${demoMatching.length} demo sample record(s) excluded from live gate blocking.)`;
+    }
   }
 
   return {
@@ -262,14 +294,7 @@ export function buildSarifExport(persistedFindings: NormalizedFinding[]) {
         status: f.status,
         severity: f.severity,
         provenance: f.provenance,
-        provenanceLabel:
-          f.provenance === 'demonstration'
-            ? 'Demo sample'
-            : f.executionMode === 'synthetic_fixture'
-              ? 'Synthetic fixture'
-              : f.executionMode === 'engine_live'
-                ? 'Engine verified (live)'
-                : 'Persisted (mode unrecorded)',
+        provenanceLabel: formatFindingProvenanceLabel(f),
         executionMode: f.executionMode ?? 'not_recorded',
         engineId: f.engineId,
         targetId: f.targetId,
@@ -278,11 +303,10 @@ export function buildSarifExport(persistedFindings: NormalizedFinding[]) {
     };
   });
 
-  const hasLiveFindings = persistedFindings.some(
-    (f) => f.provenance === 'engine_verified' && f.executionMode !== 'synthetic_fixture',
-  );
-  const hasSyntheticFindings = persistedFindings.some(
-    (f) => f.executionMode === 'synthetic_fixture',
+  const hasLiveFindings = persistedFindings.some((f) => isLiveVerifiedFinding(f));
+  const hasSyntheticFindings = persistedFindings.some((f) => isSyntheticFinding(f));
+  const hasUnrecordedFindings = persistedFindings.some(
+    (f) => f.provenance !== 'demonstration' && !isLiveVerifiedFinding(f) && !isSyntheticFinding(f),
   );
 
   return {
@@ -303,12 +327,17 @@ export function buildSarifExport(persistedFindings: NormalizedFinding[]) {
           findingCount: persistedFindings.length,
           hasVerifiedLiveFindings: hasLiveFindings,
           hasSyntheticFindings,
+          hasUnrecordedExecutionModeFindings: hasUnrecordedFindings,
           note:
             persistedFindings.length === 0
               ? 'SARIF 2.1.0 export backed by SQLite findings — no persisted findings are currently recorded.'
-              : hasLiveFindings
-                ? 'SARIF 2.1.0 export generated from persisted SQLite findings (includes engine-verified records).'
-                : 'SARIF 2.1.0 export generated from persisted SQLite findings (no engine-verified live scan results attached).',
+              : hasLiveFindings && hasSyntheticFindings
+                ? 'SARIF 2.1.0 export generated from persisted SQLite findings (includes both engine-verified live records and offline synthetic fixture records).'
+                : hasLiveFindings
+                  ? 'SARIF 2.1.0 export generated from persisted SQLite findings (includes engine-verified live records).'
+                  : hasSyntheticFindings
+                    ? 'SARIF 2.1.0 export generated from persisted SQLite findings (includes offline synthetic fixture records; no engine-verified live scan results attached).'
+                    : 'SARIF 2.1.0 export generated from persisted SQLite findings (no engine-verified live scan results attached; execution mode unrecorded or demonstration only).',
         },
       },
     ],

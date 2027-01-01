@@ -4,6 +4,7 @@ import type {
   ExecutionMode,
   NormalizedFinding,
 } from '../../src/types/domain';
+import { formatFindingProvenanceLabel } from '../../src/utils/provenance';
 import { redactSensitiveText } from './evaluator';
 import type { NativeTestResultRecord } from './runner';
 
@@ -310,7 +311,7 @@ export function renderReportMarkdown(report: NativeJobReportPayload): string {
         `### ${escapeMdCell(f.title)} (\`${escapeMdCell(f.id)}\`)`,
         '',
         `- **Severity:** ${f.severity} | **Status:** ${f.status} | **Category:** ${f.category}`,
-        `- **Provenance:** ${f.executionMode === 'synthetic_fixture' ? 'Synthetic fixture (offline)' : f.executionMode === 'engine_live' ? 'Engine verified (live)' : 'Persisted (mode unrecorded)'}`,
+        `- **Provenance:** ${formatFindingProvenanceLabel(f)}`,
         `- **Fingerprint:** \`${escapeMdCell(f.fingerprint)}\``,
         `- **Remediation:** ${escapeMdCell(f.remediationSummary)}`,
         '',
@@ -321,17 +322,35 @@ export function renderReportMarkdown(report: NativeJobReportPayload): string {
   return lines.join('\n');
 }
 
+function trimOrNull(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function getComparisonModeMetadata(
   comparisonMode: AssessmentComparisonMode,
   baselineJob: AssessmentJobRecord,
   candidateJob: AssessmentJobRecord,
+  baselineResultCount: number,
+  candidateResultCount: number,
+  comparedTestCount: number,
   removedTestCount: number,
   configChanged: boolean,
   engineVersionChanged: boolean,
+  configMetadataComplete: boolean,
+  engineVersionMetadataComplete: boolean,
 ): { modeLabel: string; modeExplanation: string; canEstablishRemediation: boolean } {
   const isSynthetic =
     baselineJob.executionMode === 'synthetic_fixture' ||
     candidateJob.executionMode === 'synthetic_fixture';
+  const sameWorkspace = baselineJob.workspaceId === candidateJob.workspaceId;
+  const sameTarget = baselineJob.targetId === candidateJob.targetId;
+  const bothCompleted = baselineJob.state === 'completed' && candidateJob.state === 'completed';
+  const bothLive =
+    baselineJob.executionMode === 'engine_live' && candidateJob.executionMode === 'engine_live';
+  const hasComparedResults =
+    baselineResultCount > 0 && candidateResultCount > 0 && comparedTestCount > 0;
 
   if (comparisonMode === 'cross_target_profile_comparison') {
     return {
@@ -349,42 +368,66 @@ function getComparisonModeMetadata(
     removedTestCount > 0
       ? ` ${removedTestCount} baseline test(s) were NOT executed in the candidate run and are NOT treated as resolved.`
       : '';
+  const emptyWarning = !hasComparedResults
+    ? ` Non-empty baseline results (${baselineResultCount}), candidate results (${candidateResultCount}), and overlapping compared tests (${comparedTestCount}) are required to establish remediation verification.`
+    : '';
+  const metadataMissingParts: string[] = [];
+  if (!configMetadataComplete) metadataMissingParts.push('configuration hash');
+  if (!engineVersionMetadataComplete) metadataMissingParts.push('engine version');
+  const missingMetadataWarning =
+    metadataMissingParts.length > 0
+      ? ` Missing ${metadataMissingParts.join(' and ')} metadata on one or both jobs — remediation verification cannot be established.`
+      : '';
   const configWarning =
     configChanged || engineVersionChanged
       ? ` Configuration or engine version changed between runs — interpret deltas cautiously.`
       : '';
+  const workspaceWarning = !sameWorkspace
+    ? ` Jobs belong to different workspaces — remediation verification cannot be established.`
+    : '';
+  const stateWarning = !bothCompleted
+    ? ` Both baseline and candidate jobs must be completed to establish remediation verification.`
+    : '';
 
   if (comparisonMode === 'same_target_retest') {
     const canEstablish =
       !isSynthetic &&
-      candidateJob.executionMode === 'engine_live' &&
-      baselineJob.executionMode === 'engine_live' &&
-      candidateJob.state === 'completed' &&
+      hasComparedResults &&
+      sameWorkspace &&
+      sameTarget &&
+      bothLive &&
+      bothCompleted &&
+      configMetadataComplete &&
       !configChanged &&
+      engineVersionMetadataComplete &&
       !engineVersionChanged;
     return {
       modeLabel: 'Same-Target Retest Comparison',
       modeExplanation: isSynthetic
-        ? `Compares targeted retest results on the same target (${candidateJob.targetId}) in offline synthetic_fixture mode. Validates workflow mechanics only — does NOT verify live production remediation.${coverageWarning}${configWarning}`
-        : `Compares targeted retest results on the same target (${candidateJob.targetId}).${coverageWarning}${configWarning}`,
+        ? `Compares targeted retest results on the same target (${candidateJob.targetId}) in offline synthetic_fixture mode. Validates workflow mechanics only — does NOT verify live production remediation.${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`
+        : `Compares targeted retest results on the same target (${candidateJob.targetId}).${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`,
       canEstablishRemediation: canEstablish,
     };
   }
 
   const canEstablish =
     !isSynthetic &&
-    candidateJob.executionMode === 'engine_live' &&
-    baselineJob.executionMode === 'engine_live' &&
-    candidateJob.state === 'completed' &&
+    hasComparedResults &&
+    sameWorkspace &&
+    sameTarget &&
+    bothLive &&
+    bothCompleted &&
     removedTestCount === 0 &&
+    configMetadataComplete &&
     !configChanged &&
+    engineVersionMetadataComplete &&
     !engineVersionChanged;
 
   return {
     modeLabel: 'Same-Target Regression Comparison',
     modeExplanation: isSynthetic
-      ? `Compares two runs against the same target (${candidateJob.targetId}) in offline synthetic_fixture mode. Validates regression diff mechanics only — does NOT verify live production remediation.${coverageWarning}${configWarning}`
-      : `Compares two runs against the same target (${candidateJob.targetId}) for regressions and coverage drift.${coverageWarning}${configWarning}`,
+      ? `Compares two runs against the same target (${candidateJob.targetId}) in offline synthetic_fixture mode. Validates regression diff mechanics only — does NOT verify live production remediation.${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`
+      : `Compares two runs against the same target (${candidateJob.targetId}) for regressions and coverage drift.${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`,
     canEstablishRemediation: canEstablish,
   };
 }
@@ -467,24 +510,29 @@ export function compareNativeJobResults(
     comparisonMode = 'same_target_regression';
   }
 
-  const baselineConfigSha256 = baselineJob.configSha256 ?? null;
-  const candidateConfigSha256 = candidateJob.configSha256 ?? null;
-  const configChanged = Boolean(
-    baselineConfigSha256 && candidateConfigSha256 && baselineConfigSha256 !== candidateConfigSha256,
-  );
-  const baselineEngineVersion = baselineJob.engineVersion ?? null;
-  const candidateEngineVersion = candidateJob.engineVersion ?? null;
-  const engineVersionChanged = Boolean(
-    baselineEngineVersion && candidateEngineVersion && baselineEngineVersion !== candidateEngineVersion,
-  );
+  const baselineConfigSha256 = trimOrNull(baselineJob.configSha256);
+  const candidateConfigSha256 = trimOrNull(candidateJob.configSha256);
+  const configMetadataComplete = Boolean(baselineConfigSha256 && candidateConfigSha256);
+  const configChanged =
+    configMetadataComplete && baselineConfigSha256 !== candidateConfigSha256;
+  const baselineEngineVersion = trimOrNull(baselineJob.engineVersion);
+  const candidateEngineVersion = trimOrNull(candidateJob.engineVersion);
+  const engineVersionMetadataComplete = Boolean(baselineEngineVersion && candidateEngineVersion);
+  const engineVersionChanged =
+    engineVersionMetadataComplete && baselineEngineVersion !== candidateEngineVersion;
 
   const { modeLabel, modeExplanation, canEstablishRemediation } = getComparisonModeMetadata(
     comparisonMode,
     baselineJob,
     candidateJob,
+    baselineResults.length,
+    candidateResults.length,
+    comparedTestCount,
     removedTestIds.length,
     configChanged,
     engineVersionChanged,
+    configMetadataComplete,
+    engineVersionMetadataComplete,
   );
 
   const summary = {

@@ -920,7 +920,15 @@ export function createApiRouter(
     if (!assertWorkspaceAccess(db, config, req, res, candidate.workspaceId, 'assessments:read')) {
       return;
     }
-    const baselineJobId = typeof req.query.baselineJobId === 'string' ? req.query.baselineJobId.trim() : '';
+    const rawBaselineJobId = req.query.baselineJobId;
+    if (Array.isArray(rawBaselineJobId)) {
+      res.status(400).json({
+        error: 'Query parameter baselineJobId must be provided only once.',
+        code: 'VALIDATION_ERROR',
+      });
+      return;
+    }
+    const baselineJobId = typeof rawBaselineJobId === 'string' ? rawBaselineJobId.trim() : '';
     if (!baselineJobId) {
       res.status(400).json({ error: 'Query parameter baselineJobId is required.', code: 'VALIDATION_ERROR' });
       return;
@@ -942,7 +950,22 @@ export function createApiRouter(
     }
 
     let requestedMode: ReturnType<typeof AssessmentComparisonModeSchema.parse> | undefined;
-    if (typeof req.query.mode === 'string' && req.query.mode.trim()) {
+    if (req.query.mode !== undefined) {
+      if (Array.isArray(req.query.mode)) {
+        res.status(400).json({
+          error: 'Query parameter mode must be provided only once.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
+      if (typeof req.query.mode !== 'string' || !req.query.mode.trim()) {
+        res.status(400).json({
+          error:
+            'Query parameter mode must be a non-empty string: same_target_retest, same_target_regression, or cross_target_profile_comparison.',
+          code: 'VALIDATION_ERROR',
+        });
+        return;
+      }
       const parsedMode = AssessmentComparisonModeSchema.safeParse(req.query.mode.trim());
       if (!parsedMode.success) {
         res.status(400).json({
@@ -1467,16 +1490,93 @@ export function createApiRouter(
     }
 
     const actor = getActorLabel(req);
-    const nativeCaseMatch =
-      existing.finding.engineId === 'native' && existing.finding.evidenceExcerpt
-        ? /testCase=(nat-[a-z0-9-]+)/i.exec(existing.finding.evidenceExcerpt)
-        : null;
-    const baselineForRem = getJobById(db, existing.finding.jobId);
-    const canLinkBaseline = Boolean(
-      baselineForRem &&
-        baselineForRem.workspaceId === existing.workspaceId &&
-        baselineForRem.targetId === existing.finding.targetId,
-    );
+    const isNativeFinding = existing.finding.engineId === 'native';
+    let baselineJobIdToLink: string | undefined;
+    let comparisonModeToLink: 'same_target_retest' | undefined;
+    let nativeTestCaseId: string | undefined;
+
+    if (isNativeFinding) {
+      const blockRetest = (status: number, code: string, message: string): void => {
+        appendServerAuditLog(db, {
+          workspaceId: existing.workspaceId ?? null,
+          actor,
+          action: 'remediation_retest_blocked',
+          resourceType: 'remediation_item',
+          resourceId: existing.id,
+          details: `Retest blocked for finding ${existing.finding!.id}: ${code} — ${message}`,
+        });
+        res.status(status).json({ error: message, code });
+      };
+
+      const baselineForRem = getJobById(db, existing.finding.jobId);
+      if (!baselineForRem) {
+        blockRetest(404, 'BASELINE_NOT_FOUND', `Baseline assessment job "${existing.finding.jobId}" not found.`);
+        return;
+      }
+      if (!existing.workspaceId || baselineForRem.workspaceId !== existing.workspaceId) {
+        blockRetest(
+          403,
+          'WORKSPACE_FORBIDDEN',
+          'Forbidden: baseline job and remediation finding must belong to the same workspace.',
+        );
+        return;
+      }
+      if (!baselineForRem.selectedEngines.includes('native')) {
+        blockRetest(
+          400,
+          'NON_NATIVE_BASELINE',
+          `Baseline job "${baselineForRem.id}" did not execute the native assessment engine.`,
+        );
+        return;
+      }
+      if (baselineForRem.state !== 'completed') {
+        blockRetest(
+          409,
+          'INVALID_BASELINE_STATE',
+          `Baseline job "${baselineForRem.id}" must be completed before running a retest (currently "${baselineForRem.state}").`,
+        );
+        return;
+      }
+      if (baselineForRem.targetId !== existing.finding.targetId) {
+        blockRetest(
+          400,
+          'CROSS_TARGET_RETEST_REJECTED',
+          `Baseline job "${baselineForRem.id}" target ("${baselineForRem.targetId}") does not match finding target ("${existing.finding.targetId}").`,
+        );
+        return;
+      }
+      const baselineResults = getNativeResultsForJob(db, baselineForRem.id, baselineForRem.workspaceId);
+      if (baselineResults.length === 0) {
+        blockRetest(
+          409,
+          'BASELINE_RESULTS_EMPTY',
+          `Baseline job "${baselineForRem.id}" has no persisted native test results.`,
+        );
+        return;
+      }
+      const linkedRow = db
+        .prepare(
+          `SELECT test_case_id
+           FROM native_test_results
+           WHERE finding_id = ? AND job_id = ? AND workspace_id = ?
+           LIMIT 1`,
+        )
+        .get(existing.finding.id, baselineForRem.id, baselineForRem.workspaceId) as
+        | { test_case_id: string }
+        | undefined;
+      if (!linkedRow || !linkedRow.test_case_id) {
+        blockRetest(
+          409,
+          'BASELINE_TEST_CASE_NOT_FOUND',
+          `No persisted native_test_results row is linked to finding "${existing.finding.id}" in baseline job "${baselineForRem.id}".`,
+        );
+        return;
+      }
+      baselineJobIdToLink = baselineForRem.id;
+      comparisonModeToLink = 'same_target_retest';
+      nativeTestCaseId = linkedRow.test_case_id;
+    }
+
     try {
       const job = submitAssessmentJob(
         db,
@@ -1484,13 +1584,13 @@ export function createApiRouter(
         gateway,
         {
           targetId: existing.finding.targetId,
-          baselineJobId: canLinkBaseline ? existing.finding.jobId : undefined,
-          comparisonMode: canLinkBaseline ? 'same_target_retest' : undefined,
+          baselineJobId: baselineJobIdToLink,
+          comparisonMode: comparisonModeToLink,
           mode: 'individual',
           selectedEngines: [existing.finding.engineId],
           categories: [existing.finding.domain || existing.finding.category],
           moduleId: `remediation-retest:${existing.id}`,
-          testCaseIds: nativeCaseMatch ? [nativeCaseMatch[1]] : undefined,
+          testCaseIds: nativeTestCaseId ? [nativeTestCaseId] : undefined,
         },
         { actor },
       );
@@ -1498,8 +1598,8 @@ export function createApiRouter(
         db,
         existing.id,
         job.id,
-        existing.finding.engineId === 'native'
-          ? `Requested targeted offline native retest for finding ${existing.finding.id}${nativeCaseMatch ? ` (testCase=${nativeCaseMatch[1]})` : ''} (synthetic_fixture — does NOT represent verified external live remediation).`
+        isNativeFinding
+          ? `Requested targeted offline native retest for finding ${existing.finding.id}${nativeTestCaseId ? ` (testCase=${nativeTestCaseId})` : ''} (synthetic_fixture — does NOT represent verified external live remediation).`
           : `Requested retest check for finding ${existing.finding.id} on engine ${existing.finding.engineId} (local orchestration only; cannot verify external fix).`,
         actor,
         existing.workspaceId ?? null,

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -67,6 +67,7 @@ export function NativeAssessmentPanel({
   const [submitting, setSubmitting] = useState(false);
   const [exportingFormat, setExportingFormat] = useState<NativeReportFormat | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const compareReqIdRef = useRef(0);
 
   const demoTargets = useMemo(
     () => targets.filter((t) => t.targetKind === 'local_demo'),
@@ -161,6 +162,14 @@ export function NativeAssessmentPanel({
     void fetchResults(activeJobId);
   }, [activeJobId, activeJobState, fetchResults]);
 
+  // Immediately clear any stale comparison / remediation-verification state
+  // whenever the selected candidate or baseline job changes.
+  useEffect(() => {
+    compareReqIdRef.current += 1;
+    setComparison(null);
+    setLoadingCompare(false);
+  }, [activeJobId, baselineJobId]);
+
   const toggleNativeCategory = (catId: NativeCategoryId) => {
     setSelectedNativeCategories((prev) =>
       prev.includes(catId) ? prev.filter((id) => id !== catId) : [...prev, catId],
@@ -217,6 +226,8 @@ export function NativeAssessmentPanel({
     if (!activeJob || !activeJobIsRetestable) return;
     setSubmitting(true);
     setFeedback(null);
+    compareReqIdRef.current += 1;
+    setComparison(null);
     try {
       const { job, baselineJobId: baseId } = await apiClient.retestJob(activeJob.id, {
         targetId: activeJob.targetId,
@@ -240,6 +251,8 @@ export function NativeAssessmentPanel({
 
   const handleCompare = async () => {
     if (!activeJobId || !baselineJobId) return;
+    const reqId = ++compareReqIdRef.current;
+    setComparison(null);
     setLoadingCompare(true);
     setFeedback(null);
     try {
@@ -248,14 +261,19 @@ export function NativeAssessmentPanel({
           ? 'cross_target_profile_comparison'
           : undefined;
       const res = await apiClient.compareJobs(activeJobId, baselineJobId, explicitMode);
+      if (compareReqIdRef.current !== reqId) return;
       setComparison(res.comparison);
     } catch (err) {
+      if (compareReqIdRef.current !== reqId) return;
+      setComparison(null);
       setFeedback({
         kind: 'error',
         text: err instanceof ApiError ? err.message : 'Unable to compare assessment jobs.',
       });
     } finally {
-      setLoadingCompare(false);
+      if (compareReqIdRef.current === reqId) {
+        setLoadingCompare(false);
+      }
     }
   };
 
@@ -493,7 +511,12 @@ export function NativeAssessmentPanel({
                   <select
                     id="native-baseline-select"
                     value={baselineJobId}
-                    onChange={(e) => setBaselineJobId(e.target.value)}
+                    onChange={(e) => {
+                      compareReqIdRef.current += 1;
+                      setComparison(null);
+                      setLoadingCompare(false);
+                      setBaselineJobId(e.target.value);
+                    }}
                     className="h-8 px-2.5 text-xs rounded-md bg-[var(--surface-well)] border border-[var(--border)] text-[var(--ink)] min-w-[200px]"
                   >
                     <option value="">Select baseline job...</option>

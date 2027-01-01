@@ -492,9 +492,23 @@ export function submitAssessmentJob(
     if (!trimmedBaseId) {
       throw new JobExecutionError(400, 'BASELINE_INVALID', 'baselineJobId must be a non-empty string when provided.');
     }
+    const validModes: readonly AssessmentComparisonMode[] = [
+      'same_target_retest',
+      'same_target_regression',
+      'cross_target_profile_comparison',
+    ];
+    if (!resolvedComparisonMode || !validModes.includes(resolvedComparisonMode)) {
+      throw new JobExecutionError(
+        400,
+        'COMPARISON_MODE_REQUIRED',
+        'An explicit valid comparisonMode (same_target_retest, same_target_regression, or cross_target_profile_comparison) is required when baselineJobId is supplied.',
+      );
+    }
     const baseRow = db
-      .prepare('SELECT id, workspace_id, target_id FROM assessment_jobs WHERE id = ?')
-      .get(trimmedBaseId) as { id: string; workspace_id: string; target_id: string } | undefined;
+      .prepare('SELECT id, workspace_id, target_id, state, selected_engines_json FROM assessment_jobs WHERE id = ?')
+      .get(trimmedBaseId) as
+      | { id: string; workspace_id: string; target_id: string; state: string; selected_engines_json: string }
+      | undefined;
     if (!baseRow) {
       throw new JobExecutionError(404, 'BASELINE_NOT_FOUND', `Baseline assessment job "${trimmedBaseId}" not found.`);
     }
@@ -506,7 +520,6 @@ export function submitAssessmentJob(
         'Forbidden: baseline job and target must belong to the same valid workspace.',
       );
     }
-    resolvedBaselineJobId = baseRow.id;
     if (resolvedComparisonMode === 'same_target_retest' || resolvedComparisonMode === 'same_target_regression') {
       if (baseRow.target_id !== target.id) {
         throw new JobExecutionError(
@@ -515,7 +528,41 @@ export function submitAssessmentJob(
           'Same-target retest/regression requires using the baseline job target. Use cross_target_profile_comparison for different targets.',
         );
       }
+      let baseEngines: string[] = [];
+      try {
+        const parsed = JSON.parse(baseRow.selected_engines_json);
+        if (Array.isArray(parsed)) {
+          baseEngines = parsed.filter((e): e is string => typeof e === 'string');
+        }
+      } catch {
+        baseEngines = [];
+      }
+      if (!baseEngines.includes('native')) {
+        throw new JobExecutionError(
+          400,
+          'NON_NATIVE_BASELINE',
+          `Baseline job "${baseRow.id}" did not execute the native assessment engine and cannot be used for a same-target native retest or regression comparison.`,
+        );
+      }
+      if (baseRow.state !== 'completed') {
+        throw new JobExecutionError(
+          409,
+          'INVALID_BASELINE_STATE',
+          `Baseline job "${baseRow.id}" must be completed before running a same-target retest or regression comparison (currently "${baseRow.state}").`,
+        );
+      }
+      const resultCountRow = db
+        .prepare('SELECT COUNT(*) AS count FROM native_test_results WHERE job_id = ? AND workspace_id = ?')
+        .get(baseRow.id, baseWsId) as { count: number } | undefined;
+      if (!resultCountRow || resultCountRow.count === 0) {
+        throw new JobExecutionError(
+          409,
+          'BASELINE_RESULTS_EMPTY',
+          `Baseline job "${baseRow.id}" has no persisted native test results and cannot be used for a same-target retest or regression comparison.`,
+        );
+      }
     }
+    resolvedBaselineJobId = baseRow.id;
   }
 
   db.prepare(

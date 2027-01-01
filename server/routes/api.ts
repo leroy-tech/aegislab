@@ -39,7 +39,9 @@ import {
   getFindingById,
   getRemediationById,
   listFindings,
+  listFindingsPage,
   listRemediations,
+  listRemediationsPage,
   recordRemediationRetestAudit,
   remediationHasVerifiedLiveRetest,
 } from '../services/remediationService';
@@ -136,6 +138,13 @@ export function createApiRouter(
   options?: { dnsLookupFn?: Parameters<typeof validateSafeExternalUrlWithDns>[1] extends infer O ? O extends { lookupFn?: infer L } ? L : never : never },
 ): Router {
   const router = Router();
+
+  // Ensure nosniff is consistently applied to every API response (including errors
+  // and standalone router mounts outside server.ts).
+  router.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+  });
 
   // Resolve cookie/Bearer session and validate Origin/CSRF on cookie mutations.
   router.use(attachAuthContext(db, config));
@@ -1014,10 +1023,12 @@ export function createApiRouter(
     }
 
     const results = getNativeResultsForJob(db, job.id, job.workspaceId);
-    const findings = listFindings(db, {
+    const findings = listFindingsPage(db, {
       jobId: job.id,
       workspaceIds: [job.workspaceId],
-    });
+      limit: 500,
+      offset: 0,
+    }).items;
     const report = buildNativeJobReport(job, results, findings);
     const safeJobId = job.id.replace(/[^a-zA-Z0-9_-]/g, '_');
 
@@ -1159,7 +1170,26 @@ export function createApiRouter(
   router.get('/findings', requirePermission(db, config, 'findings:read'), (req, res) => {
     const queryStr = (key: string) =>
       typeof req.query[key] === 'string' && req.query[key].trim() ? req.query[key].trim() : undefined;
-    const findings = listFindings(db, {
+    const parseIntParam = (key: string, min: number, max: number): { value?: number; error?: string } => {
+      const raw = req.query[key];
+      if (raw === undefined) return {};
+      if (Array.isArray(raw) || typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
+        return { error: `Query parameter ${key} must be an integer between ${min} and ${max}.` };
+      }
+      const num = Number(raw.trim());
+      if (!Number.isSafeInteger(num) || num < min || num > max) {
+        return { error: `Query parameter ${key} must be an integer between ${min} and ${max}.` };
+      }
+      return { value: num };
+    };
+    const limitParam = parseIntParam('limit', 1, 500);
+    const offsetParam = parseIntParam('offset', 0, 1000000);
+    if (limitParam.error || offsetParam.error) {
+      res.status(400).json({ error: limitParam.error ?? offsetParam.error, code: 'VALIDATION_ERROR' });
+      return;
+    }
+
+    const page = listFindingsPage(db, {
       q: queryStr('q'),
       severity: queryStr('severity'),
       status: queryStr('status'),
@@ -1167,8 +1197,20 @@ export function createApiRouter(
       engineId: queryStr('engineId'),
       jobId: queryStr('jobId'),
       workspaceIds: getAuthorizedWorkspaceIds(req, config, 'findings:read'),
+      limit: limitParam.value,
+      offset: offsetParam.value,
     });
-    res.json({ findings });
+    res.json({
+      findings: page.items,
+      pagination: {
+        totalCount: page.totalCount,
+        returnedCount: page.items.length,
+        limit: page.limit,
+        offset: page.offset,
+        hasMore: page.hasMore,
+        truncated: page.truncated,
+      },
+    });
   });
 
   router.get('/findings/:id', requirePermission(db, config, 'findings:read'), (req, res) => {
@@ -1308,15 +1350,46 @@ export function createApiRouter(
   router.get('/remediations', requirePermission(db, config, 'remediations:read'), (req, res) => {
     const queryStr = (key: string) =>
       typeof req.query[key] === 'string' && req.query[key].trim() ? req.query[key].trim() : undefined;
-    const remediations = listRemediations(db, {
+    const parseIntParam = (key: string, min: number, max: number): { value?: number; error?: string } => {
+      const raw = req.query[key];
+      if (raw === undefined) return {};
+      if (Array.isArray(raw) || typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
+        return { error: `Query parameter ${key} must be an integer between ${min} and ${max}.` };
+      }
+      const num = Number(raw.trim());
+      if (!Number.isSafeInteger(num) || num < min || num > max) {
+        return { error: `Query parameter ${key} must be an integer between ${min} and ${max}.` };
+      }
+      return { value: num };
+    };
+    const limitParam = parseIntParam('limit', 1, 500);
+    const offsetParam = parseIntParam('offset', 0, 1000000);
+    if (limitParam.error || offsetParam.error) {
+      res.status(400).json({ error: limitParam.error ?? offsetParam.error, code: 'VALIDATION_ERROR' });
+      return;
+    }
+
+    const page = listRemediationsPage(db, {
       status: queryStr('status'),
       priority: queryStr('priority'),
       findingId: queryStr('findingId'),
       owner: queryStr('owner'),
       q: queryStr('q'),
       workspaceIds: getAuthorizedWorkspaceIds(req, config, 'remediations:read'),
+      limit: limitParam.value,
+      offset: offsetParam.value,
     });
-    res.json({ remediations });
+    res.json({
+      remediations: page.items,
+      pagination: {
+        totalCount: page.totalCount,
+        returnedCount: page.items.length,
+        limit: page.limit,
+        offset: page.offset,
+        hasMore: page.hasMore,
+        truncated: page.truncated,
+      },
+    });
   });
 
   router.get('/remediations/:id', requirePermission(db, config, 'remediations:read'), (req, res) => {

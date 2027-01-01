@@ -11,7 +11,7 @@ import type {
 } from '../../src/types/domain';
 import type { PythonGatewayClient } from './gatewayClient';
 import { executeNativeAssessment } from '../native/runner';
-import { NATIVE_ENGINE_VERSION, type NativeCategoryId } from '../native/testCatalog';
+import { getNativeTestCases, NATIVE_ENGINE_VERSION, type NativeCategoryId } from '../native/testCatalog';
 
 export function appendServerAuditLog(
   db: DatabaseSync,
@@ -486,8 +486,16 @@ export function submitAssessmentJob(
   }
 
   let resolvedBaselineJobId: string | null = null;
-  let resolvedComparisonMode: AssessmentComparisonMode | null = input.comparisonMode ?? null;
-  if (input.baselineJobId !== undefined) {
+  let resolvedComparisonMode: AssessmentComparisonMode | null = null;
+  if (input.baselineJobId === undefined) {
+    if (input.comparisonMode !== undefined) {
+      throw new JobExecutionError(
+        400,
+        'BASELINE_REQUIRED_FOR_COMPARISON',
+        'baselineJobId is required when comparisonMode is supplied.',
+      );
+    }
+  } else {
     const trimmedBaseId = typeof input.baselineJobId === 'string' ? input.baselineJobId.trim() : '';
     if (!trimmedBaseId) {
       throw new JobExecutionError(400, 'BASELINE_INVALID', 'baselineJobId must be a non-empty string when provided.');
@@ -497,7 +505,8 @@ export function submitAssessmentJob(
       'same_target_regression',
       'cross_target_profile_comparison',
     ];
-    if (!resolvedComparisonMode || !validModes.includes(resolvedComparisonMode)) {
+    const requestedMode = input.comparisonMode;
+    if (!requestedMode || !validModes.includes(requestedMode)) {
       throw new JobExecutionError(
         400,
         'COMPARISON_MODE_REQUIRED',
@@ -505,9 +514,19 @@ export function submitAssessmentJob(
       );
     }
     const baseRow = db
-      .prepare('SELECT id, workspace_id, target_id, state, selected_engines_json FROM assessment_jobs WHERE id = ?')
+      .prepare(
+        'SELECT id, workspace_id, target_id, state, selected_engines_json, is_demo_execution, execution_mode FROM assessment_jobs WHERE id = ?',
+      )
       .get(trimmedBaseId) as
-      | { id: string; workspace_id: string; target_id: string; state: string; selected_engines_json: string }
+      | {
+          id: string;
+          workspace_id: string;
+          target_id: string;
+          state: string;
+          selected_engines_json: string;
+          is_demo_execution: number;
+          execution_mode: string | null;
+        }
       | undefined;
     if (!baseRow) {
       throw new JobExecutionError(404, 'BASELINE_NOT_FOUND', `Baseline assessment job "${trimmedBaseId}" not found.`);
@@ -520,7 +539,7 @@ export function submitAssessmentJob(
         'Forbidden: baseline job and target must belong to the same valid workspace.',
       );
     }
-    if (resolvedComparisonMode === 'same_target_retest' || resolvedComparisonMode === 'same_target_regression') {
+    if (requestedMode === 'same_target_retest' || requestedMode === 'same_target_regression') {
       if (baseRow.target_id !== target.id) {
         throw new JobExecutionError(
           400,
@@ -528,41 +547,79 @@ export function submitAssessmentJob(
           'Same-target retest/regression requires using the baseline job target. Use cross_target_profile_comparison for different targets.',
         );
       }
-      let baseEngines: string[] = [];
-      try {
-        const parsed = JSON.parse(baseRow.selected_engines_json);
-        if (Array.isArray(parsed)) {
-          baseEngines = parsed.filter((e): e is string => typeof e === 'string');
-        }
-      } catch {
-        baseEngines = [];
+    } else if (baseRow.target_id === target.id) {
+      throw new JobExecutionError(
+        400,
+        'INVALID_COMPARISON_MODE',
+        'cross_target_profile_comparison requires different baseline and candidate targets. Use same_target_retest or same_target_regression for the same target.',
+      );
+    }
+    let baseEngines: string[] = [];
+    try {
+      const parsed = JSON.parse(baseRow.selected_engines_json);
+      if (Array.isArray(parsed)) {
+        baseEngines = parsed.filter((e): e is string => typeof e === 'string');
       }
-      if (!baseEngines.includes('native')) {
-        throw new JobExecutionError(
-          400,
-          'NON_NATIVE_BASELINE',
-          `Baseline job "${baseRow.id}" did not execute the native assessment engine and cannot be used for a same-target native retest or regression comparison.`,
-        );
-      }
-      if (baseRow.state !== 'completed') {
-        throw new JobExecutionError(
-          409,
-          'INVALID_BASELINE_STATE',
-          `Baseline job "${baseRow.id}" must be completed before running a same-target retest or regression comparison (currently "${baseRow.state}").`,
-        );
-      }
-      const resultCountRow = db
-        .prepare('SELECT COUNT(*) AS count FROM native_test_results WHERE job_id = ? AND workspace_id = ?')
-        .get(baseRow.id, baseWsId) as { count: number } | undefined;
-      if (!resultCountRow || resultCountRow.count === 0) {
-        throw new JobExecutionError(
-          409,
-          'BASELINE_RESULTS_EMPTY',
-          `Baseline job "${baseRow.id}" has no persisted native test results and cannot be used for a same-target retest or regression comparison.`,
-        );
-      }
+    } catch {
+      baseEngines = [];
+    }
+    if (!baseEngines.includes('native')) {
+      throw new JobExecutionError(
+        400,
+        'NON_NATIVE_BASELINE',
+        `Baseline job "${baseRow.id}" did not execute the native assessment engine and cannot be used as a comparison baseline.`,
+      );
+    }
+    if (baseRow.state !== 'completed') {
+      throw new JobExecutionError(
+        409,
+        'INVALID_BASELINE_STATE',
+        `Baseline job "${baseRow.id}" must be completed before running a comparison (currently "${baseRow.state}").`,
+      );
+    }
+    // Reject contradictory or incompatible execution provenance against this candidate job
+    // (queued native jobs here are always local_demo synthetic executions: is_demo_execution = 1).
+    const baseIsDemo = Boolean(baseRow.is_demo_execution);
+    // Queued jobs in this offline stage always persist is_demo_execution = 1.
+    const candidateIsDemo = true;
+    if (baseRow.execution_mode === 'engine_live' && baseIsDemo) {
+      throw new JobExecutionError(
+        400,
+        'INCONSISTENT_PROVENANCE',
+        `Baseline job "${baseRow.id}" has contradictory provenance metadata (is_demo_execution=true with execution_mode=engine_live).`,
+      );
+    }
+    if (baseIsDemo !== candidateIsDemo || (baseRow.execution_mode !== null && baseRow.execution_mode !== 'synthetic_fixture')) {
+      throw new JobExecutionError(
+        400,
+        'PROVENANCE_MISMATCH',
+        `Baseline job "${baseRow.id}" execution provenance (${baseRow.execution_mode ?? 'unrecorded'}, isDemo=${String(baseIsDemo)}) is incompatible with this local demo candidate run.`,
+      );
+    }
+    const resultCountRow = db
+      .prepare('SELECT COUNT(*) AS count FROM native_test_results WHERE job_id = ? AND workspace_id = ?')
+      .get(baseRow.id, baseWsId) as { count: number } | undefined;
+    if (!resultCountRow || resultCountRow.count === 0) {
+      throw new JobExecutionError(
+        409,
+        'BASELINE_RESULTS_EMPTY',
+        `Baseline job "${baseRow.id}" has no persisted native test results and cannot be used as a comparison baseline.`,
+      );
     }
     resolvedBaselineJobId = baseRow.id;
+    resolvedComparisonMode = requestedMode;
+  }
+
+  if (uniqueEngines.includes('native') && input.testCaseIds && input.testCaseIds.length > 0) {
+    try {
+      getNativeTestCases({ testCaseIds: input.testCaseIds });
+    } catch (err) {
+      throw new JobExecutionError(
+        400,
+        'INVALID_TEST_CASE_ID',
+        err instanceof Error ? err.message : 'Unknown native testCaseId supplied.',
+      );
+    }
   }
 
   db.prepare(

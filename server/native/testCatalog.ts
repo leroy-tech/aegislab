@@ -990,7 +990,15 @@ export function getNativeTestCases(options?: {
   let cases = NATIVE_TEST_CASES;
 
   if (options?.testCaseIds && options.testCaseIds.length > 0) {
-    const allowedIds = new Set(options.testCaseIds.map((id) => id.trim()));
+    const requestedIds = Array.from(new Set(options.testCaseIds.map((id) => id.trim())));
+    const catalogIds = new Set(cases.map((tc) => tc.id));
+    const unknownIds = requestedIds.filter((id) => id.length === 0 || !catalogIds.has(id));
+    if (unknownIds.length > 0) {
+      throw new Error(
+        `Unknown native testCaseId(s): ${unknownIds.map((id) => id || '<empty>').join(', ')}.`,
+      );
+    }
+    const allowedIds = new Set(requestedIds);
     return cases.filter((tc) => allowedIds.has(tc.id));
   }
 

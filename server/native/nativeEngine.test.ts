@@ -364,8 +364,8 @@ describe('Phase 4A Native AI Security Assessment Engine — Unit Tests', () => {
   it('distinguishes same_target_retest, same_target_regression, and cross_target_profile_comparison with removed/added counts and config drift', () => {
     const baseJob = { ...makeJobStub('job-base', 'Local Demo'), targetId: 'tgt-local-demo', configSha256: '1'.repeat(64) };
     const retestSame = { ...makeJobStub('job-retest', 'Local Demo'), targetId: 'tgt-local-demo', configSha256: '2'.repeat(64) };
-    const liveBase = { ...makeJobStub('job-live-base', 'Live Target'), targetId: 'tgt-live', executionMode: 'engine_live' as const, configSha256: 'a'.repeat(64) };
-    const liveRetest = { ...makeJobStub('job-live-retest', 'Live Target'), targetId: 'tgt-live', executionMode: 'engine_live' as const, configSha256: 'a'.repeat(64) };
+    const liveBase = { ...makeJobStub('job-live-base', 'Live Target'), targetId: 'tgt-live', isDemoExecution: false, executionMode: 'engine_live' as const, configSha256: 'a'.repeat(64) };
+    const liveRetest = { ...makeJobStub('job-live-retest', 'Live Target'), targetId: 'tgt-live', isDemoExecution: false, executionMode: 'engine_live' as const, configSha256: 'a'.repeat(64) };
     const otherTarget = { ...makeJobStub('job-hard', 'Demo Hardened'), targetId: 'tgt-demo-hardened', engineVersion: 'native-4a-1.1.0' };
 
     const baseResults = [

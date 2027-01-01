@@ -55,16 +55,36 @@ export const AssessmentComparisonModeSchema = z.enum([
   'cross_target_profile_comparison',
 ]);
 
-export const CreateJobSchema = z.object({
-  targetId: z.string().trim().min(1).max(120),
-  suiteId: z.string().trim().min(1).max(120).optional(),
-  mode: OperatingModeSchema,
-  selectedEngines: z.array(EngineIdSchema).min(1).max(6),
-  categories: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
-  moduleId: z.string().trim().min(1).max(80).default('overview'),
-  nativeCategories: z.array(NativeCategoryIdSchema).min(1).max(10).optional(),
-  testCaseIds: z.array(z.string().trim().min(3).max(60)).min(1).max(60).optional(),
-});
+export const CreateJobSchema = z
+  .object({
+    targetId: z.string().trim().min(1).max(120),
+    suiteId: z.string().trim().min(1).max(120).optional(),
+    baselineJobId: z.string().trim().min(1).max(120).optional(),
+    comparisonMode: AssessmentComparisonModeSchema.optional(),
+    mode: OperatingModeSchema,
+    selectedEngines: z.array(EngineIdSchema).min(1).max(6),
+    categories: z.array(z.string().trim().min(1).max(80)).min(1).max(12),
+    moduleId: z.string().trim().min(1).max(80).default('overview'),
+    nativeCategories: z.array(NativeCategoryIdSchema).min(1).max(10).optional(),
+    testCaseIds: z.array(z.string().trim().min(3).max(60)).min(1).max(60).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.comparisonMode !== undefined && data.baselineJobId === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['baselineJobId'],
+        message: 'baselineJobId is required when comparisonMode is supplied.',
+      });
+    }
+    if (data.baselineJobId !== undefined && data.comparisonMode === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['comparisonMode'],
+        message:
+          'comparisonMode is required when baselineJobId is supplied (same_target_retest, same_target_regression, or cross_target_profile_comparison).',
+      });
+    }
+  });
 
 export const RetestJobSchema = z.object({
   targetId: z.string().trim().min(1).max(120).optional(),

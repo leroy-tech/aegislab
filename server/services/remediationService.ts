@@ -476,24 +476,53 @@ export function getFindingById(
   return mapEnrichedFindingRow(db, row, options);
 }
 
-export function listFindings(
+export interface PaginatedResult<T> {
+  items: T[];
+  totalCount: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  truncated: boolean;
+}
+
+const DEFAULT_LIST_LIMIT = 200;
+const MAX_LIST_LIMIT = 500;
+
+function normalizePagination(limit?: number, offset?: number): { limit: number; offset: number } {
+  const safeLimit =
+    typeof limit === 'number' && Number.isFinite(limit)
+      ? Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(limit)))
+      : DEFAULT_LIST_LIMIT;
+  const safeOffset =
+    typeof offset === 'number' && Number.isFinite(offset)
+      ? Math.max(0, Math.floor(offset))
+      : 0;
+  return { limit: safeLimit, offset: safeOffset };
+}
+
+export interface ListFindingsFilters {
+  q?: string;
+  severity?: string;
+  status?: string;
+  category?: string;
+  engineId?: string;
+  jobId?: string;
+  workspaceIds?: string[] | null;
+  limit?: number;
+  offset?: number;
+}
+
+export function listFindingsPage(
   db: DatabaseSync,
-  filters?: {
-    q?: string;
-    severity?: string;
-    status?: string;
-    category?: string;
-    engineId?: string;
-    jobId?: string;
-    workspaceIds?: string[] | null;
-  },
-): NormalizedFinding[] {
+  filters?: ListFindingsFilters,
+): PaginatedResult<NormalizedFinding> {
+  const { limit, offset } = normalizePagination(filters?.limit, filters?.offset);
   const clauses: string[] = [];
   const params: Array<string> = [];
 
   if (Array.isArray(filters?.workspaceIds)) {
     if (filters.workspaceIds.length === 0) {
-      return [];
+      return { items: [], totalCount: 0, limit, offset, hasMore: false, truncated: false };
     }
     const placeholders = filters.workspaceIds.map(() => '?').join(', ');
     clauses.push(`${VERIFIED_FINDING_WORKSPACE_SQL} IN (${placeholders})`);
@@ -530,11 +559,34 @@ export function listFindings(
   }
 
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const rows = db
-    .prepare(`${FINDING_BASE_SELECT} ${whereSql} ORDER BY f.updated_at DESC, f.created_at DESC LIMIT 200`)
-    .all(...params) as Array<Record<string, unknown>>;
+  const countRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM findings f
+       LEFT JOIN assessment_jobs j ON j.id = f.job_id
+       LEFT JOIN targets t ON t.id = f.target_id
+       ${whereSql}`,
+    )
+    .get(...params) as { count: number } | undefined;
+  const totalCount = Number(countRow?.count ?? 0);
 
-  return rows.map((row) => mapEnrichedFindingRow(db, row));
+  const rows = db
+    .prepare(
+      `${FINDING_BASE_SELECT} ${whereSql} ORDER BY f.updated_at DESC, f.created_at DESC LIMIT ? OFFSET ?`,
+    )
+    .all(...params, limit, offset) as Array<Record<string, unknown>>;
+  const items = rows.map((row) => mapEnrichedFindingRow(db, row));
+  const hasMore = offset + items.length < totalCount;
+  const truncated = hasMore || offset > 0;
+
+  return { items, totalCount, limit, offset, hasMore, truncated };
+}
+
+export function listFindings(
+  db: DatabaseSync,
+  filters?: ListFindingsFilters,
+): NormalizedFinding[] {
+  return listFindingsPage(db, filters).items;
 }
 
 /**
@@ -876,23 +928,28 @@ function mapRemediationRow(
   return item;
 }
 
-export function listRemediations(
+export interface ListRemediationsFilters {
+  status?: string;
+  priority?: string;
+  findingId?: string;
+  owner?: string;
+  q?: string;
+  workspaceIds?: string[] | null;
+  limit?: number;
+  offset?: number;
+}
+
+export function listRemediationsPage(
   db: DatabaseSync,
-  filters?: {
-    status?: string;
-    priority?: string;
-    findingId?: string;
-    owner?: string;
-    q?: string;
-    workspaceIds?: string[] | null;
-  },
-): RemediationItemRecord[] {
+  filters?: ListRemediationsFilters,
+): PaginatedResult<RemediationItemRecord> {
+  const { limit, offset } = normalizePagination(filters?.limit, filters?.offset);
   const clauses: string[] = [];
   const params: string[] = [];
 
   if (Array.isArray(filters?.workspaceIds)) {
     if (filters.workspaceIds.length === 0) {
-      return [];
+      return { items: [], totalCount: 0, limit, offset, hasMore: false, truncated: false };
     }
     const placeholders = filters.workspaceIds.map(() => '?').join(', ');
     clauses.push(`${VERIFIED_FINDING_WORKSPACE_SQL} IN (${placeholders})`);
@@ -924,11 +981,35 @@ export function listRemediations(
   }
 
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const rows = db
-    .prepare(`${REMEDIATION_BASE_SELECT} ${whereSql} ORDER BY r.updated_at DESC, r.created_at DESC LIMIT 200`)
-    .all(...params) as Array<Record<string, unknown>>;
+  const countRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM remediation_items r
+       JOIN findings f ON f.id = r.finding_id
+       LEFT JOIN assessment_jobs j ON j.id = f.job_id
+       LEFT JOIN targets t ON t.id = f.target_id
+       ${whereSql}`,
+    )
+    .get(...params) as { count: number } | undefined;
+  const totalCount = Number(countRow?.count ?? 0);
 
-  return rows.map((row) => mapRemediationRow(db, row));
+  const rows = db
+    .prepare(
+      `${REMEDIATION_BASE_SELECT} ${whereSql} ORDER BY r.updated_at DESC, r.created_at DESC LIMIT ? OFFSET ?`,
+    )
+    .all(...params, limit, offset) as Array<Record<string, unknown>>;
+  const items = rows.map((row) => mapRemediationRow(db, row));
+  const hasMore = offset + items.length < totalCount;
+  const truncated = hasMore || offset > 0;
+
+  return { items, totalCount, limit, offset, hasMore, truncated };
+}
+
+export function listRemediations(
+  db: DatabaseSync,
+  filters?: ListRemediationsFilters,
+): RemediationItemRecord[] {
+  return listRemediationsPage(db, filters).items;
 }
 
 export function getRemediationById(

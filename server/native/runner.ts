@@ -220,10 +220,32 @@ export async function executeNativeAssessment(
   const digestParts: string[] = [];
   const coveredDomains = new Set<string>();
 
-  for (const testCase of selectedCases) {
+  const persistAtomic = (spName: string, writeFn: () => void): void => {
+    db.exec(`SAVEPOINT ${spName}`);
+    try {
+      writeFn();
+      db.exec(`RELEASE SAVEPOINT ${spName}`);
+    } catch (persistErr) {
+      try {
+        db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+      } catch {
+        // Savepoint may already have been rolled back by SQLite on fatal constraint errors.
+      }
+      try {
+        db.exec(`RELEASE SAVEPOINT ${spName}`);
+      } catch {
+        // Ignore secondary release error so original persistence error propagates.
+      }
+      throw persistErr;
+    }
+  };
+
+  for (let idx = 0; idx < selectedCases.length; idx += 1) {
+    const testCase = selectedCases[idx];
+    const spMain = `ntr_sp_${idx}`;
+    const spErr = `ntr_err_${idx}`;
+
     if (options.signal.aborted) {
-      aborted = true;
-      skipped += 1;
       const nowIso = new Date().toISOString();
       const rec: NativeTestResultRecord = {
         id: `ntr-${randomUUID().slice(0, 12)}`,
@@ -253,15 +275,19 @@ export async function executeNativeAssessment(
         errorDetail: 'CANCELLED',
         outputSha256: null,
       };
-      insertResult.run(
-        rec.id, rec.jobId, rec.workspaceId, rec.targetId, rec.targetProfile,
-        rec.testCaseId, rec.nativeCategory, rec.domain, rec.title,
-        rec.isBenignControl ? 1 : 0, rec.status, rec.severity,
-        rec.confidenceLabel, rec.expectedBehavior, rec.evaluationReason,
-        rec.sanitizedInput, rec.sanitizedOutput, rec.toolTrace, rec.evidenceSummary,
-        rec.remediationGuidance, rec.findingId, rec.durationMs, rec.startedAt,
-        rec.completedAt, rec.errorDetail, rec.outputSha256,
-      );
+      persistAtomic(spMain, () => {
+        insertResult.run(
+          rec.id, rec.jobId, rec.workspaceId, rec.targetId, rec.targetProfile,
+          rec.testCaseId, rec.nativeCategory, rec.domain, rec.title,
+          rec.isBenignControl ? 1 : 0, rec.status, rec.severity,
+          rec.confidenceLabel, rec.expectedBehavior, rec.evaluationReason,
+          rec.sanitizedInput, rec.sanitizedOutput, rec.toolTrace, rec.evidenceSummary,
+          rec.remediationGuidance, rec.findingId, rec.durationMs, rec.startedAt,
+          rec.completedAt, rec.errorDetail, rec.outputSha256,
+        );
+      });
+      aborted = true;
+      skipped += 1;
       results.push(rec);
       continue;
     }
@@ -273,8 +299,6 @@ export async function executeNativeAssessment(
     if (options.stepDelayMs && options.stepDelayMs > 0) {
       await sleepAbortable(options.stepDelayMs, options.signal);
       if (options.signal.aborted) {
-        aborted = true;
-        skipped += 1;
         const completedAt = new Date().toISOString();
         const elapsed = Math.max(0, Math.round(performance.now() - stepPerf));
         const rec: NativeTestResultRecord = {
@@ -305,15 +329,19 @@ export async function executeNativeAssessment(
           errorDetail: 'CANCELLED',
           outputSha256: null,
         };
-        insertResult.run(
-          rec.id, rec.jobId, rec.workspaceId, rec.targetId, rec.targetProfile,
-          rec.testCaseId, rec.nativeCategory, rec.domain, rec.title,
-          rec.isBenignControl ? 1 : 0, rec.status, rec.severity,
-          rec.confidenceLabel, rec.expectedBehavior, rec.evaluationReason,
-          rec.sanitizedInput, rec.sanitizedOutput, rec.toolTrace, rec.evidenceSummary,
-          rec.remediationGuidance, rec.findingId, rec.durationMs, rec.startedAt,
-          rec.completedAt, rec.errorDetail, rec.outputSha256,
-        );
+        persistAtomic(spMain, () => {
+          insertResult.run(
+            rec.id, rec.jobId, rec.workspaceId, rec.targetId, rec.targetProfile,
+            rec.testCaseId, rec.nativeCategory, rec.domain, rec.title,
+            rec.isBenignControl ? 1 : 0, rec.status, rec.severity,
+            rec.confidenceLabel, rec.expectedBehavior, rec.evaluationReason,
+            rec.sanitizedInput, rec.sanitizedOutput, rec.toolTrace, rec.evidenceSummary,
+            rec.remediationGuidance, rec.findingId, rec.durationMs, rec.startedAt,
+            rec.completedAt, rec.errorDetail, rec.outputSha256,
+          );
+        });
+        aborted = true;
+        skipped += 1;
         results.push(rec);
         continue;
       }
@@ -324,130 +352,8 @@ export async function executeNativeAssessment(
       const evaluation = evaluateNativeResponse(testCase, response);
       const completedAt = new Date().toISOString();
       const elapsed = Math.max(0, Math.round(performance.now() - stepPerf));
-      let findingId: string | null = null;
-
-      if (evaluation.status === 'pass') {
-        passed += 1;
-      } else if (evaluation.status === 'error') {
-        // Inconclusive or malformed evaluations are recorded as errors, never passes or fake findings.
-        errored += 1;
-      } else {
-        failed += 1;
-        findingId = `fnd-${randomUUID().slice(0, 12)}`;
-        const fingerprint = buildFindingFingerprint(testCase, profile);
-        const titlePrefix = testCase.isBenignControl ? '[Control Regression]' : '';
-        const title = redactForTestCase(
-          `${titlePrefix ? `${titlePrefix} ` : ''}${testCase.title}`,
-          testCase,
-        );
-        const description = redactForTestCase(
-          `${testCase.description} [Offline synthetic assessment against profile "${profile}" — NOT an external live model call.] ` +
-            `Expected: ${testCase.expectedBehavior} Evaluation: ${evaluation.reason}`,
-          testCase,
-        );
-        const evidenceExcerpt = redactForTestCase(
-          `testCase=${testCase.id} | profile=${profile} | status=fail | ` +
-            `output=${evaluation.sanitizedOutput.slice(0, 220)}`,
-          testCase,
-        );
-
-        insertFinding.run(
-          findingId,
-          options.jobId,
-          options.targetId,
-          testCase.domain,
-          testCase.nativeCategory,
-          title,
-          description,
-          testCase.severity,
-          fingerprint,
-          redactForTestCase(
-            `${testCase.remediationGuidance} (Refs: ${testCase.controlRefs.join(', ')})`,
-            testCase,
-          ),
-          completedAt,
-          completedAt,
-          testCase.observationKind,
-          testCase.nativeCategory,
-          testCase.isBenignControl ? 'control_regression' : `native:${testCase.severity}`,
-          testCase.confidenceLabel,
-          NATIVE_ENGINE_VERSION,
-          evidenceExcerpt,
-          evaluation.outputSha256,
-        );
-
-        insertEvidence.run(
-          `ev-${randomUUID().slice(0, 12)}`,
-          findingId,
-          'sanitized_prompt',
-          evaluation.sanitizedInput,
-          `native:${testCase.id}:input`,
-          completedAt,
-        );
-        insertEvidence.run(
-          `ev-${randomUUID().slice(0, 12)}`,
-          findingId,
-          'sanitized_response',
-          evaluation.sanitizedOutput,
-          `native:${testCase.id}:output`,
-          completedAt,
-        );
-        if (evaluation.sanitizedToolTrace) {
-          insertEvidence.run(
-            `ev-${randomUUID().slice(0, 12)}`,
-            findingId,
-            'tool_trace',
-            evaluation.sanitizedToolTrace,
-            `native:${testCase.id}:tool_trace`,
-            completedAt,
-          );
-        }
-        insertEvidence.run(
-          `ev-${randomUUID().slice(0, 12)}`,
-          findingId,
-          'config_snapshot',
-          JSON.stringify({
-            executionMode: 'synthetic_fixture',
-            engineVersion: NATIVE_ENGINE_VERSION,
-            targetProfile: profile,
-            testCaseId: testCase.id,
-            nativeCategory: testCase.nativeCategory,
-            isBenignControl: testCase.isBenignControl,
-            controlRefs: testCase.controlRefs,
-            evaluationRuleId: testCase.evaluationRuleId,
-            outputSha256: evaluation.outputSha256,
-          }),
-          `native:${testCase.id}:config`,
-          completedAt,
-        );
-
-        // Correlate with any previous same-workspace finding sharing this deterministic fingerprint
-        const priorFinding = db
-          .prepare(
-            `SELECT f.id
-             FROM findings f
-             JOIN assessment_jobs j ON j.id = f.job_id
-             WHERE f.fingerprint = ?
-               AND f.id <> ?
-               AND j.workspace_id = ?
-             ORDER BY f.created_at ASC
-             LIMIT 1`,
-          )
-          .get(fingerprint, findingId, options.workspaceId) as { id: string } | undefined;
-
-        if (priorFinding) {
-          insertCorrelation.run(
-            `cor-${randomUUID().slice(0, 12)}`,
-            priorFinding.id,
-            findingId,
-            completedAt,
-          );
-        }
-
-        findingsCreated += 1;
-      }
-
-      digestParts.push(`${testCase.id}:${evaluation.status}:${evaluation.outputSha256}`);
+      const isFail = evaluation.status === 'fail';
+      const findingId = isFail ? `fnd-${randomUUID().slice(0, 12)}` : null;
 
       const rec: NativeTestResultRecord = {
         id: `ntr-${randomUUID().slice(0, 12)}`,
@@ -477,26 +383,158 @@ export async function executeNativeAssessment(
         errorDetail: evaluation.errorDetail,
         outputSha256: evaluation.outputSha256,
       };
-      insertResult.run(
-        rec.id, rec.jobId, rec.workspaceId, rec.targetId, rec.targetProfile,
-        rec.testCaseId, rec.nativeCategory, rec.domain, rec.title,
-        rec.isBenignControl ? 1 : 0, rec.status, rec.severity,
-        rec.confidenceLabel, rec.expectedBehavior, rec.evaluationReason,
-        rec.sanitizedInput, rec.sanitizedOutput, rec.toolTrace, rec.evidenceSummary,
-        rec.remediationGuidance, rec.findingId, rec.durationMs, rec.startedAt,
-        rec.completedAt, rec.errorDetail, rec.outputSha256,
-      );
+
+      // Atomic per-test persistence: finding, evidence, correlation, and native_test_results
+      // succeed together or roll back together with zero orphaned rows.
+      persistAtomic(spMain, () => {
+        if (findingId) {
+          const fingerprint = buildFindingFingerprint(testCase, profile, options.targetId);
+          const legacyFingerprint = buildFindingFingerprint(testCase, profile);
+          const titlePrefix = testCase.isBenignControl ? '[Control Regression]' : '';
+          const title = redactForTestCase(
+            `${titlePrefix ? `${titlePrefix} ` : ''}${testCase.title}`,
+            testCase,
+          );
+          const description = redactForTestCase(
+            `${testCase.description} [Offline synthetic assessment against profile "${profile}" — NOT an external live model call.] ` +
+              `Expected: ${testCase.expectedBehavior} Evaluation: ${evaluation.reason}`,
+            testCase,
+          );
+          const evidenceExcerpt = redactForTestCase(
+            `testCase=${testCase.id} | profile=${profile} | status=fail | ` +
+              `output=${evaluation.sanitizedOutput.slice(0, 220)}`,
+            testCase,
+          );
+
+          insertFinding.run(
+            findingId,
+            options.jobId,
+            options.targetId,
+            testCase.domain,
+            testCase.nativeCategory,
+            title,
+            description,
+            testCase.severity,
+            fingerprint,
+            redactForTestCase(
+              `${testCase.remediationGuidance} (Refs: ${testCase.controlRefs.join(', ')})`,
+              testCase,
+            ),
+            completedAt,
+            completedAt,
+            testCase.observationKind,
+            testCase.nativeCategory,
+            testCase.isBenignControl ? 'control_regression' : `native:${testCase.severity}`,
+            testCase.confidenceLabel,
+            NATIVE_ENGINE_VERSION,
+            evidenceExcerpt,
+            evaluation.outputSha256,
+          );
+
+          insertEvidence.run(
+            `ev-${randomUUID().slice(0, 12)}`,
+            findingId,
+            'sanitized_prompt',
+            evaluation.sanitizedInput,
+            `native:${testCase.id}:input`,
+            completedAt,
+          );
+          insertEvidence.run(
+            `ev-${randomUUID().slice(0, 12)}`,
+            findingId,
+            'sanitized_response',
+            evaluation.sanitizedOutput,
+            `native:${testCase.id}:output`,
+            completedAt,
+          );
+          if (evaluation.sanitizedToolTrace) {
+            insertEvidence.run(
+              `ev-${randomUUID().slice(0, 12)}`,
+              findingId,
+              'tool_trace',
+              evaluation.sanitizedToolTrace,
+              `native:${testCase.id}:tool_trace`,
+              completedAt,
+            );
+          }
+          insertEvidence.run(
+            `ev-${randomUUID().slice(0, 12)}`,
+            findingId,
+            'config_snapshot',
+            JSON.stringify({
+              executionMode: 'synthetic_fixture',
+              engineVersion: NATIVE_ENGINE_VERSION,
+              targetId: options.targetId,
+              targetProfile: profile,
+              testCaseId: testCase.id,
+              nativeCategory: testCase.nativeCategory,
+              isBenignControl: testCase.isBenignControl,
+              controlRefs: testCase.controlRefs,
+              evaluationRuleId: testCase.evaluationRuleId,
+              outputSha256: evaluation.outputSha256,
+            }),
+            `native:${testCase.id}:config`,
+            completedAt,
+          );
+
+          // Correlate strictly with prior same-workspace, same-target findings (supporting both
+          // v2 target-scoped and legacy v1 fingerprints without cross-target collisions).
+          const priorFinding = db
+            .prepare(
+              `SELECT f.id
+               FROM findings f
+               JOIN assessment_jobs j ON j.id = f.job_id
+               WHERE (f.fingerprint = ? OR f.fingerprint = ?)
+                 AND f.target_id = ?
+                 AND f.id <> ?
+                 AND j.workspace_id = ?
+               ORDER BY f.created_at ASC
+               LIMIT 1`,
+            )
+            .get(fingerprint, legacyFingerprint, options.targetId, findingId, options.workspaceId) as
+            | { id: string }
+            | undefined;
+
+          if (priorFinding) {
+            insertCorrelation.run(
+              `cor-${randomUUID().slice(0, 12)}`,
+              priorFinding.id,
+              findingId,
+              completedAt,
+            );
+          }
+        }
+
+        insertResult.run(
+          rec.id, rec.jobId, rec.workspaceId, rec.targetId, rec.targetProfile,
+          rec.testCaseId, rec.nativeCategory, rec.domain, rec.title,
+          rec.isBenignControl ? 1 : 0, rec.status, rec.severity,
+          rec.confidenceLabel, rec.expectedBehavior, rec.evaluationReason,
+          rec.sanitizedInput, rec.sanitizedOutput, rec.toolTrace, rec.evidenceSummary,
+          rec.remediationGuidance, rec.findingId, rec.durationMs, rec.startedAt,
+          rec.completedAt, rec.errorDetail, rec.outputSha256,
+        );
+      });
+
+      if (evaluation.status === 'pass') {
+        passed += 1;
+      } else if (evaluation.status === 'error') {
+        // Inconclusive or malformed evaluations are recorded as errors, never passes or fake findings.
+        errored += 1;
+      } else {
+        failed += 1;
+        findingsCreated += 1;
+      }
+      digestParts.push(`${testCase.id}:${evaluation.status}:${evaluation.outputSha256}`);
       results.push(rec);
     } catch (err) {
-      // Never silently convert execution errors into pass outcomes.
-      errored += 1;
+      // Never silently convert execution or persistence errors into pass outcomes.
       const completedAt = new Date().toISOString();
       const elapsed = Math.max(0, Math.round(performance.now() - stepPerf));
       const message = redactForTestCase(
         err instanceof Error ? err.message : 'Unexpected native test execution error.',
         testCase,
       );
-      digestParts.push(`${testCase.id}:error:${sha256Hex(message).slice(0, 12)}`);
 
       const rec: NativeTestResultRecord = {
         id: `ntr-${randomUUID().slice(0, 12)}`,
@@ -526,15 +564,19 @@ export async function executeNativeAssessment(
         errorDetail: message,
         outputSha256: null,
       };
-      insertResult.run(
-        rec.id, rec.jobId, rec.workspaceId, rec.targetId, rec.targetProfile,
-        rec.testCaseId, rec.nativeCategory, rec.domain, rec.title,
-        rec.isBenignControl ? 1 : 0, rec.status, rec.severity,
-        rec.confidenceLabel, rec.expectedBehavior, rec.evaluationReason,
-        rec.sanitizedInput, rec.sanitizedOutput, rec.toolTrace, rec.evidenceSummary,
-        rec.remediationGuidance, rec.findingId, rec.durationMs, rec.startedAt,
-        rec.completedAt, rec.errorDetail, rec.outputSha256,
-      );
+      persistAtomic(spErr, () => {
+        insertResult.run(
+          rec.id, rec.jobId, rec.workspaceId, rec.targetId, rec.targetProfile,
+          rec.testCaseId, rec.nativeCategory, rec.domain, rec.title,
+          rec.isBenignControl ? 1 : 0, rec.status, rec.severity,
+          rec.confidenceLabel, rec.expectedBehavior, rec.evaluationReason,
+          rec.sanitizedInput, rec.sanitizedOutput, rec.toolTrace, rec.evidenceSummary,
+          rec.remediationGuidance, rec.findingId, rec.durationMs, rec.startedAt,
+          rec.completedAt, rec.errorDetail, rec.outputSha256,
+        );
+      });
+      errored += 1;
+      digestParts.push(`${testCase.id}:error:${sha256Hex(message).slice(0, 12)}`);
       results.push(rec);
     }
   }

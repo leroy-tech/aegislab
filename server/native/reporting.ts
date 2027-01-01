@@ -125,14 +125,24 @@ export interface AssessmentRegressionComparison {
 export const SYNTHETIC_REPORT_DISCLAIMER =
   'Offline native synthetic assessment report (execution_mode=synthetic_fixture). Results validate AegisLab detection, normalization, evidence, and remediation workflows against bundled local demo targets and do NOT represent external live model assessments.';
 
+export const DEMO_REPORT_DISCLAIMER =
+  'Demonstration assessment report (is_demo_execution=true). Results are NOT live engine-verified assessments and cannot establish production remediation closure, even if execution_mode metadata is inconsistent.';
+
 export const ORCHESTRATION_REPORT_DISCLAIMER =
   'Orchestration / legacy assessment report (execution_mode not recorded as synthetic_fixture or engine_live). No offline native synthetic test cases or live external model scans are represented by null metadata.';
 
 export function neutralizeCsvCell(value: unknown): string {
   const raw = redactSensitiveText(value === null || value === undefined ? '' : String(value));
-  const flattened = raw.replace(/\r?\n/g, ' ');
-  // Neutralize spreadsheet formula injection vectors (=, +, -, @, tab, CR)
-  const safe = /^[=+\-@\t\r]/.test(flattened) ? `'${flattened}` : flattened;
+  // Neutralize spreadsheet formula injection vectors (=, +, -, @, tab, CR, LF, leading
+  // whitespace/control/Unicode-space before a formula prefix) BEFORE flattening newlines
+  // so "\n=1+1" or "  =cmd()" cannot slip past the prefix check.
+  const startsWithDangerousControl = /^[\t\r\n\u000B\u000C]/.test(raw);
+  const flattened = raw.replace(/[\r\n]+/g, ' ');
+  const startsWithFormula =
+    startsWithDangerousControl ||
+    /^[=+\-@\t\r]/.test(flattened) ||
+    /^[\s\u0000-\u001F\u00A0\uFEFF]*[=+\-@]/.test(flattened);
+  const safe = startsWithFormula ? `'${flattened}` : flattened;
   if (/[",]/.test(safe)) {
     return `"${safe.replace(/"/g, '""')}"`;
   }
@@ -152,11 +162,19 @@ export function buildNativeJobReport(
   const benignControlFailures = results.filter((r) => r.isBenignControl && r.status === 'fail').length;
   const executionMode = job.executionMode ?? null;
   const isSynthetic = executionMode === 'synthetic_fixture';
+  const isContradictoryDemoLive = Boolean(job.isDemoExecution) && executionMode === 'engine_live';
+  const disclaimer = isContradictoryDemoLive
+    ? DEMO_REPORT_DISCLAIMER
+    : isSynthetic
+      ? SYNTHETIC_REPORT_DISCLAIMER
+      : job.isDemoExecution
+        ? DEMO_REPORT_DISCLAIMER
+        : ORCHESTRATION_REPORT_DISCLAIMER;
 
   return {
     schemaVersion: 'aegislab-phase4a-report-v1',
     generatedAt: new Date().toISOString(),
-    disclaimer: isSynthetic ? SYNTHETIC_REPORT_DISCLAIMER : ORCHESTRATION_REPORT_DISCLAIMER,
+    disclaimer,
     job: {
       id: job.id,
       workspaceId: job.workspaceId,
@@ -205,7 +223,7 @@ export function buildNativeJobReport(
       category: f.category,
       domain: f.domain,
       fingerprint: f.fingerprint,
-      provenance: f.provenance,
+      provenance: isContradictoryDemoLive ? 'demonstration' : f.provenance,
       executionMode: f.executionMode ?? null,
       confidenceLabel: f.confidenceLabel ?? null,
       remediationSummary: redactSensitiveText(f.remediationSummary),
@@ -260,10 +278,16 @@ export function renderReportCsv(report: NativeJobReportPayload): string {
   return [headers.join(','), ...rows].join('\n');
 }
 
-function escapeMdCell(value: unknown): string {
+export function escapeMdCell(value: unknown): string {
   return redactSensitiveText(value === null || value === undefined ? '' : String(value))
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
-    .replace(/\r?\n/g, ' ');
+    .replace(/`/g, '\\`')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
 }
 
 export function renderReportMarkdown(report: NativeJobReportPayload): string {
@@ -341,14 +365,22 @@ function getComparisonModeMetadata(
   configMetadataComplete: boolean,
   engineVersionMetadataComplete: boolean,
 ): { modeLabel: string; modeExplanation: string; canEstablishRemediation: boolean } {
+  const isDemo =
+    Boolean(baselineJob.isDemoExecution) || Boolean(candidateJob.isDemoExecution);
   const isSynthetic =
     baselineJob.executionMode === 'synthetic_fixture' ||
     candidateJob.executionMode === 'synthetic_fixture';
   const sameWorkspace = baselineJob.workspaceId === candidateJob.workspaceId;
   const sameTarget = baselineJob.targetId === candidateJob.targetId;
   const bothCompleted = baselineJob.state === 'completed' && candidateJob.state === 'completed';
+  const consistentProvenance =
+    Boolean(baselineJob.isDemoExecution) === Boolean(candidateJob.isDemoExecution) &&
+    (baselineJob.executionMode ?? null) === (candidateJob.executionMode ?? null);
   const bothLive =
-    baselineJob.executionMode === 'engine_live' && candidateJob.executionMode === 'engine_live';
+    !isDemo &&
+    consistentProvenance &&
+    baselineJob.executionMode === 'engine_live' &&
+    candidateJob.executionMode === 'engine_live';
   const hasComparedResults =
     baselineResultCount > 0 && candidateResultCount > 0 && comparedTestCount > 0;
 
@@ -388,10 +420,18 @@ function getComparisonModeMetadata(
   const stateWarning = !bothCompleted
     ? ` Both baseline and candidate jobs must be completed to establish remediation verification.`
     : '';
+  const demoWarning = isDemo
+    ? ` One or both jobs are flagged as demonstration executions (isDemoExecution=true) and CANNOT establish live remediation closure regardless of executionMode metadata.`
+    : '';
+  const provenanceWarning = !consistentProvenance
+    ? ` Baseline and candidate jobs have inconsistent execution provenance (executionMode/isDemoExecution mismatch) — remediation verification cannot be established.`
+    : '';
 
   if (comparisonMode === 'same_target_retest') {
     const canEstablish =
+      !isDemo &&
       !isSynthetic &&
+      consistentProvenance &&
       hasComparedResults &&
       sameWorkspace &&
       sameTarget &&
@@ -404,14 +444,16 @@ function getComparisonModeMetadata(
     return {
       modeLabel: 'Same-Target Retest Comparison',
       modeExplanation: isSynthetic
-        ? `Compares targeted retest results on the same target (${candidateJob.targetId}) in offline synthetic_fixture mode. Validates workflow mechanics only — does NOT verify live production remediation.${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`
-        : `Compares targeted retest results on the same target (${candidateJob.targetId}).${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`,
+        ? `Compares targeted retest results on the same target (${candidateJob.targetId}) in offline synthetic_fixture mode. Validates workflow mechanics only — does NOT verify live production remediation.${demoWarning}${provenanceWarning}${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`
+        : `Compares targeted retest results on the same target (${candidateJob.targetId}).${demoWarning}${provenanceWarning}${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`,
       canEstablishRemediation: canEstablish,
     };
   }
 
   const canEstablish =
+    !isDemo &&
     !isSynthetic &&
+    consistentProvenance &&
     hasComparedResults &&
     sameWorkspace &&
     sameTarget &&
@@ -426,8 +468,8 @@ function getComparisonModeMetadata(
   return {
     modeLabel: 'Same-Target Regression Comparison',
     modeExplanation: isSynthetic
-      ? `Compares two runs against the same target (${candidateJob.targetId}) in offline synthetic_fixture mode. Validates regression diff mechanics only — does NOT verify live production remediation.${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`
-      : `Compares two runs against the same target (${candidateJob.targetId}) for regressions and coverage drift.${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`,
+      ? `Compares two runs against the same target (${candidateJob.targetId}) in offline synthetic_fixture mode. Validates regression diff mechanics only — does NOT verify live production remediation.${demoWarning}${provenanceWarning}${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`
+      : `Compares two runs against the same target (${candidateJob.targetId}) for regressions and coverage drift.${demoWarning}${provenanceWarning}${emptyWarning}${coverageWarning}${missingMetadataWarning}${configWarning}${workspaceWarning}${stateWarning}`,
     canEstablishRemediation: canEstablish,
   };
 }
@@ -573,7 +615,9 @@ export function compareNativeJobResults(
       baselineJob.executionMode === 'synthetic_fixture' ||
       candidateJob.executionMode === 'synthetic_fixture'
         ? SYNTHETIC_REPORT_DISCLAIMER
-        : ORCHESTRATION_REPORT_DISCLAIMER,
+        : baselineJob.isDemoExecution || candidateJob.isDemoExecution
+          ? DEMO_REPORT_DISCLAIMER
+          : ORCHESTRATION_REPORT_DISCLAIMER,
     summary,
     passToFail,
     failToPass,

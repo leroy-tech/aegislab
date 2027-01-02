@@ -120,21 +120,55 @@ export function seedDatabase(db: DatabaseSync): void {
     now,
   );
 
-  db.prepare(
-    `INSERT OR IGNORE INTO target_authorizations (
-       id, target_id, recorded_by, scope_summary, identity_verified, valid_from, valid_until, revoked_at, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    'auth-sample-01',
-    'tgt-ext-sample',
-    'demo-owner',
-    'Recorded placeholder scope — NOT identity-verified.',
-    0,
-    now,
-    null,
-    null,
-    now,
-  );
+  const hasStage4b1AuthCols = (
+    db.prepare('PRAGMA table_info(target_authorizations)').all() as Array<{ name: string }>
+  ).some((c) => c.name === 'workspace_id');
+
+  if (hasStage4b1AuthCols) {
+    db.prepare(
+      `INSERT OR IGNORE INTO target_authorizations (
+         id, target_id, workspace_id, recorded_by, target_classification, authorization_status,
+         scope_summary, authorization_basis, evidence_reference, permitted_engines_json,
+         permitted_categories_json, identity_verified, valid_from, valid_until, revoked_at,
+         audit_provenance_json, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'auth-sample-01',
+      'tgt-ext-sample',
+      DEFAULT_WORKSPACE_ID,
+      'demo-owner',
+      'authorised_external',
+      'pending',
+      'Recorded placeholder scope — NOT identity-verified.',
+      'Illustrative seed record only — not approved for execution.',
+      '',
+      '["native"]',
+      '[]',
+      0,
+      now,
+      null,
+      null,
+      '{"seeded":true,"stage":"4b.1"}',
+      now,
+      now,
+    );
+  } else {
+    db.prepare(
+      `INSERT OR IGNORE INTO target_authorizations (
+         id, target_id, recorded_by, scope_summary, identity_verified, valid_from, valid_until, revoked_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'auth-sample-01',
+      'tgt-ext-sample',
+      'demo-owner',
+      'Recorded placeholder scope — NOT identity-verified.',
+      0,
+      now,
+      null,
+      null,
+      now,
+    );
+  }
 
   // Assessment suites
   const suiteStmt = db.prepare(

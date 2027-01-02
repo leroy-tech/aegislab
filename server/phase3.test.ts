@@ -187,8 +187,8 @@ describe('Phase 3: Authentication, RBAC, CSRF, Signed Webhooks & Migration 004 I
     assert.equal(hBody.auth.configured, false);
     assert.equal(hBody.auth.externalAssessmentsPermitted, false);
     assert.equal(hBody.auth.enforced, true);
-    assert.equal(hBody.database.tableCount, 27);
-    assert.equal(hBody.database.migrationsApplied, 9);
+    assert.equal(hBody.database.tableCount, 28);
+    assert.equal(hBody.database.migrationsApplied, 10);
     assert.equal(hBody.database.foreignKeysOk, true);
     assert.equal(hBody.webhook.configured, false);
 

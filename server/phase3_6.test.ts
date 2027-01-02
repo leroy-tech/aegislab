@@ -536,10 +536,10 @@ describe('Phase 3.6 Residual Security Hardening', () => {
         6,
       );
 
-      // Apply real migrations 007, 008, and 009
+      // Apply real migrations 007, 008, 009, and 010
       const post = runMigrations(mConn.db, migDirFull);
-      assert.deepEqual(post.appliedVersions, ['007', '008', '009']);
-      assert.equal(post.totalApplied, 9);
+      assert.deepEqual(post.appliedVersions, ['007', '008', '009', '010']);
+      assert.equal(post.totalApplied, 10);
       assert.equal(mConn.db.prepare('PRAGMA foreign_key_check').all().length, 0);
       assert.deepEqual(
         (mConn.db.prepare('PRAGMA integrity_check').all() as Array<Record<string, unknown>>).map((r) => ({ ...r })),
@@ -549,7 +549,7 @@ describe('Phase 3.6 Residual Security Hardening', () => {
       // Migrations 001-006 checksums preserved untouched
       const postPreChecksums = (
         mConn.db
-          .prepare("SELECT version, checksum_sha256 FROM schema_migrations WHERE version NOT IN ('007', '008', '009') ORDER BY version")
+          .prepare("SELECT version, checksum_sha256 FROM schema_migrations WHERE version NOT IN ('007', '008', '009', '010') ORDER BY version")
           .all() as Array<Record<string, unknown>>
       ).map((r) => ({ ...r }));
       assert.deepEqual(postPreChecksums, preChecksums);
@@ -619,10 +619,10 @@ describe('Phase 3.6 Residual Security Hardening', () => {
         0,
       );
 
-      // 6 append-only triggers + 2 workspace triggers + 2 Phase 4A/4A.1 native_test_results triggers = 10
+      // 6 append-only triggers + 2 workspace triggers + 2 Phase 4A/4A.1 native_test_results triggers + 2 Stage 4B.1 target_authorizations triggers = 12
       assert.equal(
         (mConn.db.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'").get() as { c: number }).c,
-        10,
+        12,
       );
     } finally {
       mConn.close();

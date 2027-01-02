@@ -7,6 +7,7 @@ import type {
   DataPreviewMode,
   SessionAuditEntry,
   UiPreferences,
+  WorkspaceRecord,
 } from '../../types/domain';
 import { ROLE_LABELS, USER_ROLES, type UserRole } from '../../utils/authPolicy';
 import {
@@ -45,13 +46,18 @@ export function SettingsAuditPage({
   onClearAuditLog,
   onRecordExport,
 }: SettingsAuditPageProps) {
-  const { authStatus, can, signInDevLocal, logout, refreshAuth } = useAuth();
+  const { authStatus, can, signInDevLocal, switchWorkspace, rotateSession, logout, refreshAuth } = useAuth();
   const [categoryFilter, setCategoryFilter] = useState<'all' | SessionAuditEntry['category']>('all');
   const [query, setQuery] = useState('');
   const [serverLogs, setServerLogs] = useState<ServerAuditRow[]>([]);
   const [serverLogState, setServerLogState] = useState<'loading' | 'ready' | 'offline'>('loading');
   const [health, setHealth] = useState<BackendHealthSnapshot | null>(null);
   const [users, setUsers] = useState<AuthUser[]>([]);
+  const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([]);
+  const [newWsName, setNewWsName] = useState('');
+  const [newWsSlug, setNewWsSlug] = useState('');
+  const [memberWsId, setMemberWsId] = useState('ws-default');
+  const [memberRole, setMemberRole] = useState<UserRole>('readonly_auditor');
   const [securityMessage, setSecurityMessage] = useState<string | null>(null);
   const [devEmail, setDevEmail] = useState('analyst@local.invalid');
   const [devDisplayName, setDevDisplayName] = useState('Local Analyst');
@@ -76,6 +82,19 @@ export function SettingsAuditPage({
       .getHealth()
       .then((res) => setHealth(res))
       .catch(() => setHealth(null));
+    if (authStatus?.authenticated && can('targets:read')) {
+      apiClient
+        .getWorkspaces()
+        .then((res) => {
+          setWorkspaces(res.workspaces);
+          if (res.workspaces.length > 0 && !res.workspaces.some((w) => w.id === memberWsId)) {
+            setMemberWsId(res.workspaces[0].id);
+          }
+        })
+        .catch(() => setWorkspaces([]));
+    } else {
+      setWorkspaces([]);
+    }
     if (authStatus?.authenticated && can('users:admin')) {
       apiClient
         .listUsers()
@@ -115,11 +134,109 @@ export function SettingsAuditPage({
     setSecurityMessage(null);
     try {
       await apiClient.updateUserRole(userId, nextRole);
-      setSecurityMessage(`Updated user ${userId} to ${ROLE_LABELS[nextRole]}.`);
+      setSecurityMessage(`Updated user ${userId} to ${ROLE_LABELS[nextRole]}. Existing sessions revoked.`);
       loadHealthAndUsers();
       loadServerAudit();
     } catch (error) {
       setSecurityMessage(error instanceof Error ? error.message : 'Unable to update user role.');
+    }
+  };
+
+  const handleToggleUserDisabled = async (user: AuthUser) => {
+    setSecurityMessage(null);
+    try {
+      await apiClient.setUserDisabled(user.id, !user.disabled);
+      setSecurityMessage(
+        `${user.disabled ? 'Re-enabled' : 'Disabled'} ${user.email}.`,
+      );
+      loadHealthAndUsers();
+      loadServerAudit();
+    } catch (error) {
+      setSecurityMessage(error instanceof Error ? error.message : 'Unable to update user status.');
+    }
+  };
+
+  const handleAssignWorkspaceMember = async (userId: string) => {
+    setSecurityMessage(null);
+    try {
+      await apiClient.setWorkspaceMemberRole(memberWsId, userId, memberRole);
+      setSecurityMessage(`Assigned ${memberRole} in ${memberWsId}.`);
+      loadHealthAndUsers();
+      loadServerAudit();
+    } catch (error) {
+      setSecurityMessage(error instanceof Error ? error.message : 'Unable to update membership.');
+    }
+  };
+
+  const handleRemoveWorkspaceMember = async (workspaceId: string, userId: string) => {
+    setSecurityMessage(null);
+    try {
+      await apiClient.removeWorkspaceMember(workspaceId, userId);
+      setSecurityMessage(`Removed membership from ${workspaceId}.`);
+      loadHealthAndUsers();
+      loadServerAudit();
+    } catch (error) {
+      setSecurityMessage(error instanceof Error ? error.message : 'Unable to remove membership.');
+    }
+  };
+
+  const handleCreateWorkspace = async () => {
+    setSecurityMessage(null);
+    try {
+      const { workspace } = await apiClient.createWorkspace({
+        name: newWsName.trim(),
+        slug: newWsSlug.trim().toLowerCase(),
+        defaultOperatingMode: 'unified',
+      });
+      setNewWsName('');
+      setNewWsSlug('');
+      setSecurityMessage(`Created workspace "${workspace.name}" (${workspace.id}).`);
+      loadHealthAndUsers();
+      loadServerAudit();
+    } catch (error) {
+      setSecurityMessage(error instanceof Error ? error.message : 'Unable to create workspace.');
+    }
+  };
+
+  const handleStartOidcSignIn = async () => {
+    setAuthBusy(true);
+    setSecurityMessage(null);
+    try {
+      const res = await apiClient.startOidcLogin('/');
+      window.location.assign(res.authorizationEndpoint);
+    } catch (error) {
+      setSecurityMessage(
+        error instanceof Error ? error.message : 'OIDC identity provider is not configured.',
+      );
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSwitchWorkspace = async (workspaceId: string) => {
+    setAuthBusy(true);
+    setSecurityMessage(null);
+    try {
+      await switchWorkspace(workspaceId);
+      setSecurityMessage(`Switched active workspace to ${workspaceId} (session rotated).`);
+      loadServerAudit();
+    } catch (error) {
+      setSecurityMessage(error instanceof Error ? error.message : 'Unable to switch workspace.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleRotateSession = async () => {
+    setAuthBusy(true);
+    setSecurityMessage(null);
+    try {
+      await rotateSession();
+      setSecurityMessage('Session token and CSRF token rotated.');
+      loadServerAudit();
+    } catch (error) {
+      setSecurityMessage(error instanceof Error ? error.message : 'Unable to rotate session.');
+    } finally {
+      setAuthBusy(false);
     }
   };
 
@@ -296,12 +413,48 @@ export function SettingsAuditPage({
 
         {authStatus?.authenticated ? (
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)] text-xs">
+            <div className="space-y-1">
+              <span className="text-[var(--ink-secondary)]">
+                Signed in as <strong className="text-[var(--ink)]">{authStatus.user?.displayName}</strong>{' '}
+                ({authStatus.mode}) · Idle timeout {authStatus.sessionIdleTimeoutMinutes ?? 30}m. CSRF token is held strictly in memory.
+              </span>
+              {workspaces.length > 0 ? (
+                <div className="flex items-center gap-2">
+                  <label htmlFor="active-workspace-switcher" className="text-[11px] text-[var(--ink-muted)]">
+                    Active Workspace:
+                  </label>
+                  <select
+                    id="active-workspace-switcher"
+                    value={authStatus.activeWorkspaceId ?? ''}
+                    disabled={authBusy}
+                    onChange={(e) => void handleSwitchWorkspace(e.target.value)}
+                    className="h-7 px-2 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+                  >
+                    {workspaces.map((ws) => (
+                      <option key={ws.id} value={ws.id}>
+                        {ws.name} ({ws.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={() => void handleRotateSession()} disabled={authBusy}>
+                Rotate Session
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => void logout()}>
+                Sign out
+              </Button>
+            </div>
+          </div>
+        ) : authStatus?.oidcConfigured ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)] text-xs">
             <span className="text-[var(--ink-secondary)]">
-              Signed in as <strong className="text-[var(--ink)]">{authStatus.user?.displayName}</strong>{' '}
-              ({authStatus.mode}). CSRF token is held strictly in memory.
+              OIDC provider environment variables detected. Sign in via Authorization Code + PKCE.
             </span>
-            <Button variant="secondary" size="sm" onClick={() => void logout()}>
-              Sign out
+            <Button size="sm" onClick={() => void handleStartOidcSignIn()} disabled={authBusy}>
+              Sign in with OIDC
             </Button>
           </div>
         ) : null}
@@ -359,10 +512,40 @@ export function SettingsAuditPage({
         )}
 
         {authStatus?.authenticated && can('users:admin') && users.length > 0 ? (
-          <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
-            <div className="text-xs font-semibold text-[var(--ink)]">User Role Management (Admin)</div>
+          <div className="pt-3 border-t border-[var(--border-subtle)] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-[var(--ink)]">
+                User &amp; Workspace Administration (Platform Admin)
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Target workspace for membership assignment"
+                  value={memberWsId}
+                  onChange={(e) => setMemberWsId(e.target.value)}
+                  className="h-7 px-2 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+                >
+                  {workspaces.map((ws) => (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.id}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Role for membership assignment"
+                  value={memberRole}
+                  onChange={(e) => setMemberRole(e.target.value as UserRole)}
+                  className="h-7 px-2 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+                >
+                  {USER_ROLES.map((r) => (
+                    <option key={r} value={r}>
+                      {ROLE_LABELS[r]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
             <DataTable<AuthUser>
-              ariaLabel="User role management"
+              ariaLabel="User role and membership management"
               rowKey={(u) => u.id}
               rows={users}
               columns={[
@@ -371,14 +554,21 @@ export function SettingsAuditPage({
                   header: 'User',
                   render: (u) => (
                     <div>
-                      <div className="text-xs font-medium text-[var(--ink)]">{u.displayName}</div>
-                      <div className="text-[11px] text-[var(--ink-muted)]">{u.email}</div>
+                      <div className="text-xs font-medium text-[var(--ink)]">
+                        {u.displayName}{' '}
+                        {u.disabled ? (
+                          <span className="text-[10px] text-[var(--status-critical)]">(Disabled)</span>
+                        ) : null}
+                      </div>
+                      <div className="text-[11px] text-[var(--ink-muted)]">
+                        {u.email} · {u.emailVerified ? 'verified' : 'unverified'}
+                      </div>
                     </div>
                   ),
                 },
                 {
                   key: 'role',
-                  header: 'Role',
+                  header: 'Global Role',
                   render: (u) => (
                     <select
                       aria-label={`Role for ${u.email}`}
@@ -397,11 +587,56 @@ export function SettingsAuditPage({
                 },
                 {
                   key: 'workspaces',
-                  header: 'Workspaces',
+                  header: 'Memberships',
                   render: (u) => (
-                    <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                      {u.workspaceIds.join(', ') || 'none'}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {u.workspaceIds.length > 0 ? (
+                        u.workspaceIds.map((wsId) => (
+                          <span
+                            key={wsId}
+                            className="inline-flex items-center gap-1 font-mono text-[11px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--ink-secondary)]"
+                          >
+                            {wsId}:{u.workspaceRoles?.[wsId] ?? u.globalRole}
+                            {u.id !== authStatus.user?.id ? (
+                              <button
+                                type="button"
+                                className="text-[var(--status-critical)] hover:underline ml-0.5"
+                                onClick={() => void handleRemoveWorkspaceMember(wsId, u.id)}
+                                aria-label={`Remove ${u.email} from ${wsId}`}
+                              >
+                                ×
+                              </button>
+                            ) : null}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-[11px] text-[var(--ink-muted)]">none</span>
+                      )}
+                    </div>
+                  ),
+                },
+                {
+                  key: 'actions',
+                  header: 'Actions',
+                  render: (u) => (
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={u.id === authStatus.user?.id}
+                        onClick={() => void handleAssignWorkspaceMember(u.id)}
+                      >
+                        Add to {memberWsId}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={u.id === authStatus.user?.id}
+                        onClick={() => void handleToggleUserDisabled(u)}
+                      >
+                        {u.disabled ? 'Enable' : 'Disable'}
+                      </Button>
+                    </div>
                   ),
                 },
               ]}
@@ -409,6 +644,34 @@ export function SettingsAuditPage({
                 <EmptyState title="No users registered" description="Users appear here after sign-in." />
               }
             />
+            {can('workspaces:admin') ? (
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                <input
+                  type="text"
+                  value={newWsName}
+                  onChange={(e) => setNewWsName(e.target.value)}
+                  placeholder="New workspace name"
+                  aria-label="New workspace name"
+                  className="h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+                />
+                <input
+                  type="text"
+                  value={newWsSlug}
+                  onChange={(e) => setNewWsSlug(e.target.value)}
+                  placeholder="workspace-slug"
+                  aria-label="New workspace slug"
+                  className="h-8 px-2.5 text-xs font-mono rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!newWsName.trim() || !newWsSlug.trim()}
+                  onClick={() => void handleCreateWorkspace()}
+                >
+                  Create Workspace
+                </Button>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </SectionPanel>

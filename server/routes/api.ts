@@ -74,21 +74,47 @@ import {
 } from '../services/operationsService';
 import {
   AuthServiceError,
-  buildOidcAuthorizationRequest,
   createDevLocalSession,
+  createSession,
   getAuthStatusSnapshot,
   listUsers,
+  removeWorkspaceMembership,
+  resolveOidcUser,
   revokeSession,
+  rotateSession,
+  setUserDisabled,
   setWorkspaceMembershipRole,
+  switchSessionWorkspace,
   updateUserRole,
 } from '../services/authService';
 import {
+  completeOidcCallback,
+  OIDC_BINDING_COOKIE_NAME,
+  OidcError,
+  startOidcLoginTransaction,
+} from '../services/oidcService';
+import {
+  approveTargetAuthorization,
+  createTargetAuthorizationRecord,
+  evaluateTargetExecutionAuthorization,
+  getLatestTargetAuthorization,
+  getTargetAuthorizationById,
+  listTargetAuthorizations,
+  revokeTargetAuthorization,
+  TargetAuthError,
+} from '../services/targetAuthService';
+import {
   assertWorkspaceAccess,
   attachAuthContext,
+  buildClearOidcBindingCookieHeader,
   buildClearSessionCookieHeader,
+  buildOidcBindingCookieHeader,
   buildSessionCookieHeader,
+  createAuthRateLimiter,
   getActorLabel,
+  getActorUserId,
   getAuthorizedWorkspaceIds,
+  parseCookies,
   requireAuth,
   requirePermission,
   resolveCreationWorkspaceId,
@@ -112,6 +138,7 @@ import {
   CreateRemediationSchema,
   CreateSentinelCaseSchema,
   CreateSuiteSchema,
+  CreateTargetAuthorizationSchema,
   AssessmentComparisonModeSchema,
   ReportFormatSchema,
   RetestJobSchema,
@@ -123,12 +150,15 @@ import {
   LinkSentinelFindingSchema,
   LocalCicdEventSchema,
   ReopenRemediationSchema,
+  RevokeTargetAuthorizationSchema,
+  SwitchWorkspaceSchema,
   UpdateCicdPolicySchema,
   UpdateExperimentSchema,
   UpdateFindingStatusSchema,
   UpdateGovernanceControlSchema,
   UpdateRemediationSchema,
   UpdateSentinelCaseSchema,
+  UpdateUserDisabledSchema,
   UpdateUserRoleSchema,
   validateSafeExternalUrlWithDns,
 } from '../validation';
@@ -192,31 +222,40 @@ export function createApiRouter(
 
   // ---------- Authentication & RBAC ----------
 
+  const authRateLimiter = createAuthRateLimiter({
+    maxRequests: config.authRateLimitMax ?? 30,
+    windowMs: config.authRateLimitWindowMs ?? 60_000,
+    keyPrefix: 'auth',
+  });
+
   router.get('/auth/status', (req, res) => {
-    res.json(
-      getAuthStatusSnapshot(config, {
+    res.json({
+      ...getAuthStatusSnapshot(config, {
         authenticated: req.auth.authenticated,
         user: req.auth.user,
         session: req.auth.session,
         activeWorkspaceId: req.auth.activeWorkspaceId,
       }),
-    );
+      sessionIdleTimeoutMinutes: config.sessionIdleTimeoutMinutes,
+      sessionExpiresAt: req.auth.session?.expiresAt ?? null,
+    });
   });
 
   router.get('/auth/me', requireAuth(db), (req, res) => {
-    res.json(
-      getAuthStatusSnapshot(config, {
+    res.json({
+      ...getAuthStatusSnapshot(config, {
         authenticated: req.auth.authenticated,
         user: req.auth.user,
         session: req.auth.session,
         activeWorkspaceId: req.auth.activeWorkspaceId,
       }),
-    );
+      sessionIdleTimeoutMinutes: config.sessionIdleTimeoutMinutes,
+      sessionExpiresAt: req.auth.session?.expiresAt ?? null,
+    });
   });
 
-  router.get('/auth/oidc/login', (_req, res) => {
-    const requestContract = buildOidcAuthorizationRequest(config);
-    if (!requestContract) {
+  router.get('/auth/oidc/login', authRateLimiter, async (req, res) => {
+    if (!config.oidc.configured) {
       res.status(503).json({
         error:
           'OIDC identity provider is not configured. Supply OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, and OIDC_REDIRECT_URI.',
@@ -224,15 +263,133 @@ export function createApiRouter(
       });
       return;
     }
-    res.json({
-      authorizationEndpoint: requestContract.authorizationEndpoint,
-      state: requestContract.state,
-      codeChallengeMethod: 'S256',
-      note: 'Authorization Code + PKCE request prepared. Live callback exchange requires a verified IdP deployment.',
-    });
+    const returnTo = typeof req.query.returnTo === 'string' ? req.query.returnTo : '/';
+    try {
+      const tx = await startOidcLoginTransaction(
+        db,
+        config,
+        { returnTo },
+        { lookupFn: options?.dnsLookupFn },
+      );
+      res.setHeader('Set-Cookie', buildOidcBindingCookieHeader(tx.browserBindingToken, req, config));
+      if (req.query.redirect === 'true') {
+        res.redirect(302, tx.authorizationUrl);
+        return;
+      }
+      res.json({
+        authorizationEndpoint: tx.authorizationUrl,
+        codeChallengeMethod: 'S256',
+        expiresAt: tx.expiresAt,
+      });
+    } catch (error) {
+      if (error instanceof OidcError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      res.status(502).json({
+        error: 'Unable to initiate OIDC authentication flow.',
+        code: 'OIDC_INIT_FAILED',
+      });
+    }
   });
 
-  router.post('/auth/dev-session', (req, res) => {
+  router.get('/auth/oidc/callback', authRateLimiter, async (req, res) => {
+    res.setHeader('Set-Cookie', buildClearOidcBindingCookieHeader(req, config));
+    const cookies = parseCookies(req.headers.cookie);
+    const bindingToken = cookies.get(OIDC_BINDING_COOKIE_NAME) ?? null;
+
+    try {
+      const { identity, returnTo } = await completeOidcCallback(
+        db,
+        config,
+        {
+          code: typeof req.query.code === 'string' ? req.query.code : null,
+          state: typeof req.query.state === 'string' ? req.query.state : null,
+          error: typeof req.query.error === 'string' ? req.query.error : null,
+          browserBindingToken: bindingToken,
+        },
+        { lookupFn: options?.dnsLookupFn },
+      );
+
+      const user = resolveOidcUser(db, identity);
+      if (user.globalRole !== 'platform_admin' && user.workspaceIds.length === 0) {
+        res.status(403).json({
+          error:
+            'Your verified account does not yet hold membership in any workspace. Ask a platform administrator to assign workspace access.',
+          code: 'WORKSPACE_MEMBERSHIP_REQUIRED',
+        });
+        return;
+      }
+
+      const activeWorkspaceId =
+        user.workspaceIds[0] ??
+        (
+          db.prepare('SELECT id FROM workspaces ORDER BY created_at ASC LIMIT 1').get() as
+            | { id: string }
+            | undefined
+        )?.id;
+      if (!activeWorkspaceId) {
+        res.status(403).json({
+          error: 'No active workspace is available for this account.',
+          code: 'WORKSPACE_FORBIDDEN',
+        });
+        return;
+      }
+
+      // Rotate any existing session on login to prevent session fixation.
+      if (req.auth.session) {
+        revokeSession(db, req.auth.session.id, `${user.globalRole}:${user.id}`, 'reauthenticated');
+      }
+
+      const created = createSession(db, config, {
+        userId: user.id,
+        activeWorkspaceId,
+        authProvider: 'oidc',
+        ipAddress: req.ip ?? null,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+      });
+
+      res.setHeader('Set-Cookie', [
+        buildClearOidcBindingCookieHeader(req, config),
+        buildSessionCookieHeader(created.rawToken, req, config),
+      ]);
+
+      if (typeof req.headers.accept === 'string' && req.headers.accept.includes('text/html')) {
+        res.redirect(302, returnTo);
+        return;
+      }
+      res.status(200).json({
+        ...getAuthStatusSnapshot(config, {
+          authenticated: true,
+          user: created.user,
+          session: created.session,
+          activeWorkspaceId: created.session.activeWorkspaceId,
+        }),
+        sessionIdleTimeoutMinutes: config.sessionIdleTimeoutMinutes,
+        sessionExpiresAt: created.session.expiresAt,
+        returnTo,
+      });
+    } catch (error) {
+      if (error instanceof OidcError || error instanceof AuthServiceError) {
+        appendServerAuditLog(db, {
+          workspaceId: null,
+          actor: 'system:oidc-flow',
+          action: 'oidc_callback_rejected',
+          resourceType: 'oidc_transaction',
+          resourceId: error.code,
+          details: `Rejected OIDC callback (${error.code}).`,
+        });
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      res.status(500).json({
+        error: 'Unable to complete OIDC authentication callback.',
+        code: 'OIDC_CALLBACK_FAILED',
+      });
+    }
+  });
+
+  router.post('/auth/dev-session', authRateLimiter, (req, res) => {
     if (config.isProduction || !config.devAuthEnabled) {
       res.status(403).json({
         error:
@@ -248,15 +405,25 @@ export function createApiRouter(
     }
     try {
       const created = createDevLocalSession(db, config, parsed.data);
+      if (req.auth.session) {
+        revokeSession(
+          db,
+          req.auth.session.id,
+          `${created.user.globalRole}:${created.user.id}`,
+          'reauthenticated',
+        );
+      }
       res.setHeader('Set-Cookie', buildSessionCookieHeader(created.rawToken, req, config));
-      res.status(201).json(
-        getAuthStatusSnapshot(config, {
+      res.status(201).json({
+        ...getAuthStatusSnapshot(config, {
           authenticated: true,
           user: created.user,
           session: created.session,
           activeWorkspaceId: created.session.activeWorkspaceId,
         }),
-      );
+        sessionIdleTimeoutMinutes: config.sessionIdleTimeoutMinutes,
+        sessionExpiresAt: created.session.expiresAt,
+      });
     } catch (error) {
       if (error instanceof AuthServiceError) {
         res.status(error.status).json({ error: error.message, code: error.code });
@@ -266,7 +433,69 @@ export function createApiRouter(
     }
   });
 
-  router.post('/auth/logout', (req, res) => {
+  router.post('/auth/switch-workspace', requireAuth(db), (req, res) => {
+    const parsed = SwitchWorkspaceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    try {
+      const rotated = switchSessionWorkspace(db, config, {
+        session: req.auth.session!,
+        user: req.auth.user!,
+        workspaceId: parsed.data.workspaceId,
+        ipAddress: req.ip ?? null,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+      });
+      res.setHeader('Set-Cookie', buildSessionCookieHeader(rotated.rawToken, req, config));
+      res.json({
+        ...getAuthStatusSnapshot(config, {
+          authenticated: true,
+          user: rotated.user,
+          session: rotated.session,
+          activeWorkspaceId: rotated.session.activeWorkspaceId,
+        }),
+        sessionIdleTimeoutMinutes: config.sessionIdleTimeoutMinutes,
+        sessionExpiresAt: rotated.session.expiresAt,
+      });
+    } catch (error) {
+      if (error instanceof AuthServiceError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to switch workspace.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  router.post('/auth/rotate-session', requireAuth(db), (req, res) => {
+    try {
+      const rotated = rotateSession(db, config, {
+        previousSession: req.auth.session!,
+        ipAddress: req.ip ?? null,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        actorLabel: getActorLabel(req),
+      });
+      res.setHeader('Set-Cookie', buildSessionCookieHeader(rotated.rawToken, req, config));
+      res.json({
+        ...getAuthStatusSnapshot(config, {
+          authenticated: true,
+          user: rotated.user,
+          session: rotated.session,
+          activeWorkspaceId: rotated.session.activeWorkspaceId,
+        }),
+        sessionIdleTimeoutMinutes: config.sessionIdleTimeoutMinutes,
+        sessionExpiresAt: rotated.session.expiresAt,
+      });
+    } catch (error) {
+      if (error instanceof AuthServiceError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to rotate session.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  router.post('/auth/logout', authRateLimiter, (req, res) => {
     if (req.auth.session) {
       revokeSession(db, req.auth.session.id, getActorLabel(req));
     }
@@ -279,6 +508,32 @@ export function createApiRouter(
     requirePermission(db, config, 'users:admin', { alwaysRequireAuth: true }),
     (_req, res) => {
       res.json({ users: listUsers(db) });
+    },
+  );
+
+  router.patch(
+    '/auth/users/:id/disabled',
+    requirePermission(db, config, 'users:admin', { alwaysRequireAuth: true }),
+    (req, res) => {
+      const parsed = UpdateUserDisabledSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+        return;
+      }
+      try {
+        const updated = setUserDisabled(db, {
+          actorUser: req.auth.user!,
+          targetUserId: req.params.id,
+          disabled: parsed.data.disabled,
+        });
+        res.json({ user: updated });
+      } catch (error) {
+        if (error instanceof AuthServiceError) {
+          res.status(error.status).json({ error: error.message, code: error.code });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to update user status.', code: 'INTERNAL_ERROR' });
+      }
     },
   );
 
@@ -365,12 +620,18 @@ export function createApiRouter(
   });
 
   function mapTargetRow(row: Record<string, unknown>) {
+    const id = String(row.id);
+    const workspaceId = String(row.workspace_id);
     const kind = String(row.target_kind);
-    const isLocalDemo = kind === 'local_demo';
-    const executionPermitted = isLocalDemo || (config.authConfigured && config.externalAssessmentsPermitted);
+    const latestAuthorization = getLatestTargetAuthorization(db, id, workspaceId);
+    const decision = evaluateTargetExecutionAuthorization(db, config, {
+      targetId: id,
+      workspaceId,
+      selectedEngines: ['native'],
+    });
     return {
-      id: String(row.id),
-      workspaceId: String(row.workspace_id),
+      id,
+      workspaceId,
       name: String(row.name),
       targetKind: kind,
       endpointReference: String(row.endpoint_reference),
@@ -378,10 +639,9 @@ export function createApiRouter(
       description: String(row.description),
       authorizationState: String(row.authorization_state),
       authorizationNotes: String(row.authorization_notes),
-      executionPermitted,
-      executionBlockedReason: executionPermitted
-        ? null
-        : 'Blocked until verified user authentication and permission checks are configured. Recorded authorization metadata alone does not permit external execution.',
+      executionPermitted: decision.allowed,
+      executionBlockedReason: decision.allowed ? null : decision.message,
+      latestAuthorization,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -483,6 +743,161 @@ export function createApiRouter(
           return;
         }
         res.status(500).json({ error: 'Unable to update workspace membership.', code: 'INTERNAL_ERROR' });
+      }
+    },
+  );
+
+  router.delete(
+    '/workspaces/:id/members/:userId',
+    requirePermission(db, config, 'users:admin', { alwaysRequireAuth: true }),
+    (req, res) => {
+      const ws = db
+        .prepare('SELECT id FROM workspaces WHERE id = ?')
+        .get(req.params.id) as { id: string } | undefined;
+      if (!ws) {
+        res.status(404).json({ error: 'Workspace not found.', code: 'WORKSPACE_NOT_FOUND' });
+        return;
+      }
+      try {
+        const updated = removeWorkspaceMembership(db, {
+          actorUser: req.auth.user!,
+          workspaceId: ws.id,
+          targetUserId: req.params.userId,
+        });
+        res.json({ user: updated });
+      } catch (error) {
+        if (error instanceof AuthServiceError) {
+          res.status(error.status).json({ error: error.message, code: error.code });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to remove workspace membership.', code: 'INTERNAL_ERROR' });
+      }
+    },
+  );
+
+  // ---------- Target Authorization Lifecycle ----------
+
+  router.get('/targets/:id/authorizations', requirePermission(db, config, 'targets:read'), (req, res) => {
+    const targetRow = db
+      .prepare('SELECT id, workspace_id FROM targets WHERE id = ?')
+      .get(req.params.id) as { id: string; workspace_id: string } | undefined;
+    if (!targetRow) {
+      res.status(404).json({ error: 'Target not found.', code: 'TARGET_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, targetRow.workspace_id, 'targets:read')) {
+      return;
+    }
+    res.json({
+      authorizations: listTargetAuthorizations(db, {
+        targetId: targetRow.id,
+        workspaceIds: [targetRow.workspace_id],
+      }),
+    });
+  });
+
+  router.post('/targets/:id/authorizations', requirePermission(db, config, 'targets:manage'), (req, res) => {
+    const parsed = CreateTargetAuthorizationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+      return;
+    }
+    const targetRow = db
+      .prepare('SELECT id, workspace_id FROM targets WHERE id = ?')
+      .get(req.params.id) as { id: string; workspace_id: string } | undefined;
+    if (!targetRow) {
+      res.status(404).json({ error: 'Target not found.', code: 'TARGET_NOT_FOUND' });
+      return;
+    }
+    if (!assertWorkspaceAccess(db, config, req, res, targetRow.workspace_id, 'targets:manage')) {
+      return;
+    }
+    try {
+      const record = createTargetAuthorizationRecord(db, {
+        targetId: targetRow.id,
+        workspaceId: targetRow.workspace_id,
+        actorLabel: getActorLabel(req),
+        actorUserId: getActorUserId(req),
+        scopeSummary: parsed.data.scopeSummary,
+        authorizationBasis: parsed.data.authorizationBasis,
+        evidenceReference: parsed.data.evidenceReference,
+        permittedEngines: parsed.data.permittedEngines,
+        permittedCategories: parsed.data.permittedCategories,
+        validFrom: parsed.data.validFrom,
+        validUntil: parsed.data.validUntil,
+      });
+      res.status(201).json({ authorization: record });
+    } catch (error) {
+      if (error instanceof TargetAuthError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to record target authorization.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  router.post(
+    '/target-authorizations/:authId/approve',
+    requirePermission(db, config, 'targets:manage', { alwaysRequireAuth: true }),
+    (req, res) => {
+      const existing = getTargetAuthorizationById(db, req.params.authId);
+      if (!existing) {
+        res.status(404).json({ error: 'Target authorization record not found.', code: 'TARGET_AUTH_NOT_FOUND' });
+        return;
+      }
+      if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'targets:manage')) {
+        return;
+      }
+      try {
+        const approved = approveTargetAuthorization(db, config, {
+          authId: existing.id,
+          actorUser: req.auth.user!,
+          authProvider: req.auth.session!.authProvider,
+          workspaceId: existing.workspaceId,
+        });
+        res.json({ authorization: approved });
+      } catch (error) {
+        if (error instanceof TargetAuthError) {
+          res.status(error.status).json({ error: error.message, code: error.code });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to approve target authorization.', code: 'INTERNAL_ERROR' });
+      }
+    },
+  );
+
+  router.post(
+    '/target-authorizations/:authId/revoke',
+    requirePermission(db, config, 'targets:manage'),
+    (req, res) => {
+      const parsed = RevokeTargetAuthorizationSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
+        return;
+      }
+      const existing = getTargetAuthorizationById(db, req.params.authId);
+      if (!existing) {
+        res.status(404).json({ error: 'Target authorization record not found.', code: 'TARGET_AUTH_NOT_FOUND' });
+        return;
+      }
+      if (!assertWorkspaceAccess(db, config, req, res, existing.workspaceId, 'targets:manage')) {
+        return;
+      }
+      try {
+        const revoked = revokeTargetAuthorization(db, {
+          authId: existing.id,
+          actorLabel: getActorLabel(req),
+          actorUserId: getActorUserId(req),
+          workspaceId: existing.workspaceId,
+          reason: parsed.data.reason,
+        });
+        res.json({ authorization: revoked });
+      } catch (error) {
+        if (error instanceof TargetAuthError) {
+          res.status(error.status).json({ error: error.message, code: error.code });
+          return;
+        }
+        res.status(500).json({ error: 'Unable to revoke target authorization.', code: 'INTERNAL_ERROR' });
       }
     },
   );
@@ -707,7 +1122,11 @@ export function createApiRouter(
     const now = new Date().toISOString();
     const id = `tgt-${randomUUID().slice(0, 8)}`;
     const authState =
-      targetKind === 'local_demo' ? 'local_demo_permitted' : 'recorded_pending_identity';
+      targetKind === 'local_demo'
+        ? 'local_demo_permitted'
+        : targetKind === 'blocked'
+          ? 'blocked'
+          : 'recorded_pending_identity';
 
     db.prepare(
       `INSERT INTO targets (
@@ -728,16 +1147,30 @@ export function createApiRouter(
       now,
     );
 
-    if (targetKind === 'authorised_external') {
+    if (targetKind !== 'local_demo') {
+      const authStatus = targetKind === 'blocked' ? 'blocked' : 'pending';
       db.prepare(
         `INSERT INTO target_authorizations (
-           id, target_id, recorded_by, scope_summary, identity_verified, valid_from, valid_until, revoked_at, created_at
-         ) VALUES (?, ?, ?, ?, 0, ?, NULL, NULL, ?)`,
+           id, target_id, workspace_id, recorded_by, authorizing_user_id, target_classification,
+           authorization_status, scope_summary, authorization_basis, evidence_reference,
+           permitted_engines_json, permitted_categories_json, identity_verified,
+           valid_from, valid_until, approved_at, revoked_at, revoked_by, revocation_reason,
+           audit_provenance_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', '["native"]', '[]', 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)`,
       ).run(
         `auth-${randomUUID().slice(0, 8)}`,
         id,
+        workspaceId,
         getActorLabel(req),
-        authorizationNotes || 'Recorded authorization metadata — identity NOT verified.',
+        getActorUserId(req),
+        targetKind,
+        authStatus,
+        authorizationNotes ||
+          (targetKind === 'blocked'
+            ? 'Target explicitly classified as blocked.'
+            : 'Recorded authorization metadata — approval and identity verification required.'),
+        now,
+        JSON.stringify({ createdBy: getActorLabel(req), createdByUserId: getActorUserId(req), stage: '4b.1' }),
         now,
         now,
       );
@@ -752,26 +1185,8 @@ export function createApiRouter(
       details: `Registered ${targetKind} target "${name}" (authorizationState=${authState}).`,
     });
 
-    const executionPermitted = targetKind === 'local_demo';
-    res.status(201).json({
-      target: {
-        id,
-        workspaceId,
-        name,
-        targetKind,
-        endpointReference,
-        modelFamily,
-        description,
-        authorizationState: authState,
-        authorizationNotes,
-        executionPermitted,
-        executionBlockedReason: executionPermitted
-          ? null
-          : 'External execution remains disabled until real authentication and identity verification are configured.',
-        createdAt: now,
-        updatedAt: now,
-      },
-    });
+    const targetRow = db.prepare('SELECT * FROM targets WHERE id = ?').get(id) as Record<string, unknown>;
+    res.status(201).json({ target: mapTargetRow(targetRow) });
   });
 
   router.get('/jobs', requirePermission(db, config, 'assessments:read'), (req, res) => {
@@ -847,6 +1262,7 @@ export function createApiRouter(
     try {
       const job = submitAssessmentJob(db, config, gateway, parsed.data, {
         actor: getActorLabel(req),
+        actorUserId: getActorUserId(req),
       });
       res.status(202).json({ job });
     } catch (error) {
@@ -1221,17 +1637,27 @@ export function createApiRouter(
       return;
     }
 
-    const page = listFindingsPage(db, {
-      q: queryStr('q'),
-      severity: queryStr('severity'),
-      status: queryStr('status'),
-      category: queryStr('category'),
-      engineId: queryStr('engineId'),
-      jobId: queryStr('jobId'),
-      workspaceIds: getAuthorizedWorkspaceIds(req, config, 'findings:read'),
-      limit: limitParam.value,
-      offset: offsetParam.value,
-    });
+    let page;
+    try {
+      page = listFindingsPage(db, {
+        q: queryStr('q'),
+        severity: queryStr('severity'),
+        status: queryStr('status'),
+        category: queryStr('category'),
+        engineId: queryStr('engineId'),
+        jobId: queryStr('jobId'),
+        workspaceIds: getAuthorizedWorkspaceIds(req, config, 'findings:read'),
+        limit: limitParam.value,
+        offset: offsetParam.value,
+        cursor: queryStr('cursor'),
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('INVALID_CURSOR:')) {
+        res.status(400).json({ error: error.message.slice('INVALID_CURSOR:'.length), code: 'VALIDATION_ERROR' });
+        return;
+      }
+      throw error;
+    }
     res.json({
       findings: page.items,
       pagination: {
@@ -1241,6 +1667,7 @@ export function createApiRouter(
         offset: page.offset,
         hasMore: page.hasMore,
         truncated: page.truncated,
+        nextCursor: page.nextCursor ?? null,
       },
     });
   });
@@ -1401,16 +1828,26 @@ export function createApiRouter(
       return;
     }
 
-    const page = listRemediationsPage(db, {
-      status: queryStr('status'),
-      priority: queryStr('priority'),
-      findingId: queryStr('findingId'),
-      owner: queryStr('owner'),
-      q: queryStr('q'),
-      workspaceIds: getAuthorizedWorkspaceIds(req, config, 'remediations:read'),
-      limit: limitParam.value,
-      offset: offsetParam.value,
-    });
+    let page;
+    try {
+      page = listRemediationsPage(db, {
+        status: queryStr('status'),
+        priority: queryStr('priority'),
+        findingId: queryStr('findingId'),
+        owner: queryStr('owner'),
+        q: queryStr('q'),
+        workspaceIds: getAuthorizedWorkspaceIds(req, config, 'remediations:read'),
+        limit: limitParam.value,
+        offset: offsetParam.value,
+        cursor: queryStr('cursor'),
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('INVALID_CURSOR:')) {
+        res.status(400).json({ error: error.message.slice('INVALID_CURSOR:'.length), code: 'VALIDATION_ERROR' });
+        return;
+      }
+      throw error;
+    }
     res.json({
       remediations: page.items,
       pagination: {
@@ -1420,6 +1857,7 @@ export function createApiRouter(
         offset: page.offset,
         hasMore: page.hasMore,
         truncated: page.truncated,
+        nextCursor: page.nextCursor ?? null,
       },
     });
   });
@@ -1663,10 +2101,15 @@ export function createApiRouter(
         .prepare(
           `SELECT test_case_id
            FROM native_test_results
-           WHERE finding_id = ? AND job_id = ? AND workspace_id = ?
+           WHERE finding_id = ? AND job_id = ? AND workspace_id = ? AND target_id = ?
            LIMIT 1`,
         )
-        .get(existing.finding.id, baselineForRem.id, baselineForRem.workspaceId) as
+        .get(
+          existing.finding.id,
+          baselineForRem.id,
+          baselineForRem.workspaceId,
+          existing.finding.targetId,
+        ) as
         | { test_case_id: string }
         | undefined;
       if (!linkedRow || !linkedRow.test_case_id) {

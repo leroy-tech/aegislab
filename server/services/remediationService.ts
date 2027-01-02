@@ -599,10 +599,42 @@ export interface PaginatedResult<T> {
   offset: number;
   hasMore: boolean;
   truncated: boolean;
+  nextCursor?: string | null;
 }
 
 const DEFAULT_LIST_LIMIT = 200;
 const MAX_LIST_LIMIT = 500;
+
+export interface KeysetCursor {
+  u: string; // updated_at
+  c: string; // created_at
+  i: string; // id
+}
+
+export function encodeKeysetCursor(cursor: KeysetCursor): string {
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+export function decodeKeysetCursor(raw: string): KeysetCursor | null {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 512) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw.trim(), 'base64url').toString('utf8')) as Partial<KeysetCursor>;
+    if (
+      !parsed ||
+      typeof parsed.u !== 'string' ||
+      typeof parsed.c !== 'string' ||
+      typeof parsed.i !== 'string' ||
+      !parsed.u ||
+      !parsed.c ||
+      !parsed.i
+    ) {
+      return null;
+    }
+    return { u: parsed.u, c: parsed.c, i: parsed.i };
+  } catch {
+    return null;
+  }
+}
 
 function normalizePagination(limit?: number, offset?: number): { limit: number; offset: number } {
   const safeLimit =
@@ -626,6 +658,7 @@ export interface ListFindingsFilters {
   workspaceIds?: string[] | null;
   limit?: number;
   offset?: number;
+  cursor?: string;
 }
 
 export function listFindingsPage(
@@ -674,28 +707,70 @@ export function listFindingsPage(
     params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
   }
 
-  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const decodedCursor = filters?.cursor !== undefined ? decodeKeysetCursor(filters.cursor) : null;
+  if (filters?.cursor !== undefined && !decodedCursor) {
+    throw new Error('INVALID_CURSOR:Malformed pagination cursor.');
+  }
+
+  const whereCountSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const countRow = db
     .prepare(
       `SELECT COUNT(*) AS count
        FROM findings f
        LEFT JOIN assessment_jobs j ON j.id = f.job_id
        LEFT JOIN targets t ON t.id = f.target_id
-       ${whereSql}`,
+       ${whereCountSql}`,
     )
     .get(...params) as { count: number } | undefined;
   const totalCount = Number(countRow?.count ?? 0);
 
+  const pageClauses = [...clauses];
+  const pageParams = [...params];
+  if (decodedCursor) {
+    pageClauses.push(
+      '(f.updated_at < ? OR (f.updated_at = ? AND f.created_at < ?) OR (f.updated_at = ? AND f.created_at = ? AND f.id > ?))',
+    );
+    pageParams.push(
+      decodedCursor.u,
+      decodedCursor.u,
+      decodedCursor.c,
+      decodedCursor.u,
+      decodedCursor.c,
+      decodedCursor.i,
+    );
+  }
+  const wherePageSql = pageClauses.length > 0 ? `WHERE ${pageClauses.join(' AND ')}` : '';
   const rows = db
     .prepare(
-      `${FINDING_BASE_SELECT} ${whereSql} ORDER BY f.updated_at DESC, f.created_at DESC, f.id ASC LIMIT ? OFFSET ?`,
+      decodedCursor
+        ? `${FINDING_BASE_SELECT} ${wherePageSql} ORDER BY f.updated_at DESC, f.created_at DESC, f.id ASC LIMIT ?`
+        : `${FINDING_BASE_SELECT} ${wherePageSql} ORDER BY f.updated_at DESC, f.created_at DESC, f.id ASC LIMIT ? OFFSET ?`,
     )
-    .all(...params, limit, offset) as Array<Record<string, unknown>>;
-  const items = enrichFindingRowsBatch(db, rows);
-  const hasMore = offset + items.length < totalCount;
-  const truncated = hasMore || offset > 0;
+    .all(...(decodedCursor ? [...pageParams, limit + 1] : [...pageParams, limit + 1, offset])) as Array<Record<string, unknown>>;
 
-  return { items, totalCount, limit, offset, hasMore, truncated };
+  const hasMore = rows.length > limit;
+  const sliceRows = hasMore ? rows.slice(0, limit) : rows;
+  const items = enrichFindingRowsBatch(db, sliceRows);
+  const lastRow = sliceRows[sliceRows.length - 1];
+  const nextCursor =
+    hasMore && lastRow
+      ? encodeKeysetCursor({
+          u: String(lastRow.updated_at ?? lastRow.created_at),
+          c: String(lastRow.created_at),
+          i: String(lastRow.id),
+        })
+      : null;
+  const truncated = hasMore || (!decodedCursor && offset > 0) || Boolean(decodedCursor);
+
+  return {
+    items,
+    totalCount,
+    limit,
+    offset: decodedCursor ? 0 : offset,
+    hasMore,
+    truncated,
+    nextCursor,
+  };
 }
 
 /**
@@ -1327,6 +1402,7 @@ export interface ListRemediationsFilters {
   workspaceIds?: string[] | null;
   limit?: number;
   offset?: number;
+  cursor?: string;
 }
 
 export function listRemediationsPage(
@@ -1370,7 +1446,12 @@ export function listRemediationsPage(
     params.push(pattern, pattern, pattern, pattern, pattern, pattern);
   }
 
-  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const decodedCursor = filters?.cursor !== undefined ? decodeKeysetCursor(filters.cursor) : null;
+  if (filters?.cursor !== undefined && !decodedCursor) {
+    throw new Error('INVALID_CURSOR:Malformed pagination cursor.');
+  }
+
+  const whereCountSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const countRow = db
     .prepare(
       `SELECT COUNT(*) AS count
@@ -1378,21 +1459,58 @@ export function listRemediationsPage(
        JOIN findings f ON f.id = r.finding_id
        LEFT JOIN assessment_jobs j ON j.id = f.job_id
        LEFT JOIN targets t ON t.id = f.target_id
-       ${whereSql}`,
+       ${whereCountSql}`,
     )
     .get(...params) as { count: number } | undefined;
   const totalCount = Number(countRow?.count ?? 0);
 
+  const pageClauses = [...clauses];
+  const pageParams = [...params];
+  if (decodedCursor) {
+    pageClauses.push(
+      '(r.updated_at < ? OR (r.updated_at = ? AND r.created_at < ?) OR (r.updated_at = ? AND r.created_at = ? AND r.id > ?))',
+    );
+    pageParams.push(
+      decodedCursor.u,
+      decodedCursor.u,
+      decodedCursor.c,
+      decodedCursor.u,
+      decodedCursor.c,
+      decodedCursor.i,
+    );
+  }
+  const wherePageSql = pageClauses.length > 0 ? `WHERE ${pageClauses.join(' AND ')}` : '';
   const rows = db
     .prepare(
-      `${REMEDIATION_BASE_SELECT} ${whereSql} ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC LIMIT ? OFFSET ?`,
+      decodedCursor
+        ? `${REMEDIATION_BASE_SELECT} ${wherePageSql} ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC LIMIT ?`
+        : `${REMEDIATION_BASE_SELECT} ${wherePageSql} ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC LIMIT ? OFFSET ?`,
     )
-    .all(...params, limit, offset) as Array<Record<string, unknown>>;
-  const items = rows.map((row) => mapRemediationRow(db, row));
-  const hasMore = offset + items.length < totalCount;
-  const truncated = hasMore || offset > 0;
+    .all(...(decodedCursor ? [...pageParams, limit + 1] : [...pageParams, limit + 1, offset])) as Array<Record<string, unknown>>;
 
-  return { items, totalCount, limit, offset, hasMore, truncated };
+  const hasMore = rows.length > limit;
+  const sliceRows = hasMore ? rows.slice(0, limit) : rows;
+  const items = sliceRows.map((row) => mapRemediationRow(db, row));
+  const lastRow = sliceRows[sliceRows.length - 1];
+  const nextCursor =
+    hasMore && lastRow
+      ? encodeKeysetCursor({
+          u: String(lastRow.updated_at ?? lastRow.created_at),
+          c: String(lastRow.created_at),
+          i: String(lastRow.id),
+        })
+      : null;
+  const truncated = hasMore || (!decodedCursor && offset > 0) || Boolean(decodedCursor);
+
+  return {
+    items,
+    totalCount,
+    limit,
+    offset: decodedCursor ? 0 : offset,
+    hasMore,
+    truncated,
+    nextCursor,
+  };
 }
 
 export function listRemediations(

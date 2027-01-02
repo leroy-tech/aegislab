@@ -100,7 +100,7 @@ test('Migration 003 preserves existing 001/002 rows and foreign keys while addin
       .run('002', '002_add_not_run_outcome.sql', computeSha256(sql002), '2026-01-01');
 
     const res = runMigrations(conn.db);
-    assert.deepEqual(res.appliedVersions, ['003', '004', '005', '006', '007', '008', '009']);
+    assert.deepEqual(res.appliedVersions, ['003', '004', '005', '006', '007', '008', '009', '010']);
 
     const preserved = getJobById(conn.db, 'job-pre-003');
     assert.ok(preserved);

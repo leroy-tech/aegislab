@@ -12,6 +12,7 @@ import type {
 import type { PythonGatewayClient } from './gatewayClient';
 import { executeNativeAssessment } from '../native/runner';
 import { getNativeTestCases, NATIVE_ENGINE_VERSION, type NativeCategoryId } from '../native/testCatalog';
+import { evaluateTargetExecutionAuthorization } from './targetAuthService';
 
 export function appendServerAuditLog(
   db: DatabaseSync,
@@ -94,6 +95,8 @@ export interface SubmitJobOptions {
   jobId?: string;
   /** Explicit actor label derived from authenticated request context. */
   actor?: string;
+  /** Verified internal user ID persisted for background job provenance. */
+  actorUserId?: string | null;
 }
 
 interface ActiveJobEntry {
@@ -428,28 +431,31 @@ export function submitAssessmentJob(
     );
   }
 
-  // SECURITY BOUNDARY: Never execute external assessments solely on a database flag
-  // while verified user identity/authentication is not configured.
-  if (target.target_kind !== 'local_demo') {
-    if (!config.authConfigured || !config.externalAssessmentsPermitted) {
-      appendServerAuditLog(db, {
-        workspaceId: targetWorkspaceId,
-        actor: actorLabel,
-        action: 'job_blocked_external_auth_required',
-        resourceType: 'target',
-        resourceId: target.id,
-        details:
-          'Blocked external assessment request because verified user identity and permissions are not configured. Recorded authorization metadata alone does not permit execution.',
-      });
-      throw new JobExecutionError(
-        403,
-        'EXTERNAL_EXECUTION_BLOCKED',
-        'External assessments are disabled until real user authentication and permission verification are configured. Recorded target authorization metadata alone does not grant execution permission.',
-      );
-    }
-  }
-
   const uniqueEngines = Array.from(new Set(input.selectedEngines));
+
+  // SECURITY BOUNDARY: Independently verify target classification, authorization state,
+  // validity window, identity verification, and permitted engine/category scope BEFORE
+  // creating any job, engine run, finding, or evidence row.
+  const authzDecision = evaluateTargetExecutionAuthorization(db, config, {
+    targetId: target.id,
+    workspaceId: targetWorkspaceId,
+    selectedEngines: uniqueEngines,
+    requestedCategories: Array.isArray(input.categories) ? input.categories : undefined,
+  });
+  if (!authzDecision.allowed) {
+    appendServerAuditLog(db, {
+      workspaceId: targetWorkspaceId,
+      actor: actorLabel,
+      action:
+        authzDecision.code === 'EXTERNAL_EXECUTION_BLOCKED'
+          ? 'job_blocked_external_auth_required'
+          : 'job_blocked_target_authorization',
+      resourceType: 'target',
+      resourceId: target.id,
+      details: `Blocked assessment submission (${authzDecision.code}): ${authzDecision.message}`,
+    });
+    throw new JobExecutionError(authzDecision.status, authzDecision.code, authzDecision.message);
+  }
   const now = new Date().toISOString();
   const jobId = options?.jobId?.trim() || `job-${randomUUID().slice(0, 8)}`;
 
@@ -682,11 +688,12 @@ export function submitAssessmentJob(
   db.prepare(
     `INSERT INTO assessment_jobs (
        id, workspace_id, target_id, suite_id, baseline_job_id, comparison_mode, mode, state, requested_by,
+       requested_by_user_id, authorization_record_id,
        selected_engines_json, categories_json, module_id, is_demo_execution,
        summary, created_at, updated_at, started_at, completed_at, duration_ms,
        engine_version, execution_mode, error_code, cancellation_mode,
        raw_output_sha256, config_sha256
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, 1, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 'cooperative', NULL, NULL)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 'cooperative', NULL, NULL)`,
   ).run(
     jobId,
     targetWorkspaceId,
@@ -696,6 +703,8 @@ export function submitAssessmentJob(
     resolvedComparisonMode,
     input.mode,
     actorLabel,
+    options?.actorUserId ?? null,
+    authzDecision.authorizationRecordId,
     JSON.stringify(uniqueEngines),
     JSON.stringify(sanitizedInput.categories),
     input.moduleId,

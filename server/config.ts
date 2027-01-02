@@ -6,6 +6,9 @@ export interface OidcConfig {
   clientId: string | null;
   clientSecret: string | null;
   redirectUri: string | null;
+  scopes?: string[];
+  maxClockSkewSeconds?: number;
+  allowInsecureHttp?: boolean;
   configured: boolean;
 }
 
@@ -208,10 +211,13 @@ export interface ServerConfig {
   configWarnings: string[];
   configFatalErrors: string[];
   sessionTtlMinutes: number;
+  sessionIdleTimeoutMinutes?: number;
+  authRateLimitMax?: number;
+  authRateLimitWindowMs?: number;
   oidc: OidcConfig;
   webhook: WebhookSecurityConfig;
   /**
-   * External target assessments remain strictly disabled in Phase 3.2.
+   * External target assessments remain strictly disabled until separately authorized and configured.
    */
   externalAssessmentsPermitted: boolean;
 }
@@ -240,8 +246,35 @@ export function loadServerConfig(): ServerConfig {
   const devAuthAllowedWorkspaceIds = devWorkspacesParsed.workspaceIds;
   const authRequiredEnv = process.env.AUTH_REQUIRED === 'true';
 
+  const oidcScopesRaw = (process.env.OIDC_SCOPES || 'openid profile email').trim();
+  const parsedScopes = Array.from(
+    new Set(oidcScopesRaw.split(/\s+/).map((s) => s.trim()).filter(Boolean)),
+  );
+  const oidcScopes = parsedScopes.includes('openid')
+    ? parsedScopes
+    : ['openid', ...parsedScopes];
+  const oidcSkewRaw = Number(process.env.OIDC_MAX_CLOCK_SKEW_SECONDS || 60);
+  const oidcMaxClockSkewSeconds =
+    Number.isFinite(oidcSkewRaw) && oidcSkewRaw >= 0 && oidcSkewRaw <= 300 ? oidcSkewRaw : 60;
+  // Strictly forbidden in production under any circumstance.
+  const oidcAllowInsecureHttp =
+    !isProduction && process.env.OIDC_ALLOW_INSECURE_HTTP === 'true';
+
   const ttlRaw = Number(process.env.SESSION_TTL_MINUTES || 480);
   const sessionTtlMinutes = Number.isFinite(ttlRaw) && ttlRaw >= 5 && ttlRaw <= 1440 ? ttlRaw : 480;
+  const idleRaw = Number(process.env.SESSION_IDLE_TIMEOUT_MINUTES || 30);
+  const sessionIdleTimeoutMinutes = Math.min(
+    sessionTtlMinutes,
+    Number.isFinite(idleRaw) && idleRaw >= 1 && idleRaw <= 1440 ? idleRaw : 30,
+  );
+  const rateMaxRaw = Number(process.env.AUTH_RATE_LIMIT_MAX || 20);
+  const authRateLimitMax =
+    Number.isFinite(rateMaxRaw) && rateMaxRaw >= 1 && rateMaxRaw <= 300 ? Math.floor(rateMaxRaw) : 20;
+  const rateWinRaw = Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS || 60000);
+  const authRateLimitWindowMs =
+    Number.isFinite(rateWinRaw) && rateWinRaw >= 1000 && rateWinRaw <= 3600000
+      ? Math.floor(rateWinRaw)
+      : 60000;
 
   const webhookSecret = (process.env.WEBHOOK_HMAC_SECRET || '').trim() || null;
   const webhookEnabledFlag = process.env.WEBHOOK_ENABLED === 'true';
@@ -358,11 +391,17 @@ export function loadServerConfig(): ServerConfig {
     configWarnings,
     configFatalErrors,
     sessionTtlMinutes,
+    sessionIdleTimeoutMinutes,
+    authRateLimitMax,
+    authRateLimitWindowMs,
     oidc: {
       issuerUrl: oidcIssuer,
       clientId: oidcClientId,
       clientSecret: oidcClientSecret,
       redirectUri: oidcRedirectUri,
+      scopes: oidcScopes,
+      maxClockSkewSeconds: oidcMaxClockSkewSeconds,
+      allowInsecureHttp: oidcAllowInsecureHttp,
       configured: oidcHasAllEnv,
     },
     webhook: {

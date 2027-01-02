@@ -1,9 +1,10 @@
-import { useState, type FormEvent } from 'react';
-import { BookmarkPlus, Plus, Trash2, X } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { BookmarkPlus, Plus, ShieldAlert, ShieldCheck, Trash2, X } from 'lucide-react';
 import { apiClient, ApiError } from '../../services/api/client';
 import type {
   AssessmentSuiteRecord,
   EngineId,
+  TargetAuthorizationRecord,
   TargetKind,
   TargetRecord,
 } from '../../types/domain';
@@ -21,7 +22,7 @@ export interface TargetSuiteControlsProps {
   onFeedback: (feedback: { kind: 'ok' | 'error'; text: string }) => void;
 }
 
-type OpenPanel = 'none' | 'target' | 'suite';
+type OpenPanel = 'none' | 'target' | 'suite' | 'authorization';
 
 export function TargetSuiteControls({
   selectedEngines,
@@ -52,12 +53,91 @@ export function TargetSuiteControls({
   const [savingSuite, setSavingSuite] = useState(false);
   const [suiteError, setSuiteError] = useState<string | null>(null);
 
+  // Target authorization management state
+  const [authRecords, setAuthRecords] = useState<TargetAuthorizationRecord[]>([]);
+  const [authScope, setAuthScope] = useState('');
+  const [authBasis, setAuthBasis] = useState('');
+  const [authEvidence, setAuthEvidence] = useState('');
+  const [authExpiry, setAuthExpiry] = useState('');
+  const [revokeReason, setRevokeReason] = useState('Scope ended or authorization withdrawn.');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   // Deletion busy state
   const [deletingTarget, setDeletingTarget] = useState(false);
   const [deletingSuite, setDeletingSuite] = useState(false);
 
   const canDeleteTarget = Boolean(activeTarget && activeTarget.id !== 'tgt-local-demo');
   const canDeleteSuite = Boolean(activeSuite && !activeSuite.isDemoTemplate);
+
+  const loadAuthorizations = (targetId: string) => {
+    apiClient
+      .getTargetAuthorizations(targetId)
+      .then((res) => setAuthRecords(res.authorizations))
+      .catch(() => setAuthRecords([]));
+  };
+
+  useEffect(() => {
+    if (openPanel === 'authorization' && activeTarget) {
+      loadAuthorizations(activeTarget.id);
+    }
+  }, [openPanel, activeTarget?.id]);
+
+  const handleRecordAuthorization = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!activeTarget) return;
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      await apiClient.createTargetAuthorization(activeTarget.id, {
+        scopeSummary: authScope.trim(),
+        authorizationBasis: authBasis.trim() || undefined,
+        evidenceReference: authEvidence.trim() || undefined,
+        permittedEngines: selectedEngines.length > 0 ? selectedEngines : ['native'],
+        validUntil: authExpiry ? new Date(authExpiry).toISOString() : null,
+      });
+      setAuthScope('');
+      setAuthBasis('');
+      setAuthEvidence('');
+      setAuthExpiry('');
+      loadAuthorizations(activeTarget.id);
+      onFeedback({ kind: 'ok', text: `Recorded authorization for "${activeTarget.name}".` });
+    } catch (error) {
+      setAuthError(error instanceof ApiError ? error.message : 'Unable to record authorization.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleApproveAuth = async (authId: string) => {
+    if (!activeTarget) return;
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      await apiClient.approveTargetAuthorization(authId);
+      loadAuthorizations(activeTarget.id);
+      onFeedback({ kind: 'ok', text: `Approved authorization ${authId}.` });
+    } catch (error) {
+      setAuthError(error instanceof ApiError ? error.message : 'Approval rejected by backend policy.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleRevokeAuth = async (authId: string) => {
+    if (!activeTarget) return;
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      await apiClient.revokeTargetAuthorization(authId, revokeReason.trim() || 'Revoked by user');
+      loadAuthorizations(activeTarget.id);
+      onFeedback({ kind: 'ok', text: `Revoked authorization ${authId}.` });
+    } catch (error) {
+      setAuthError(error instanceof ApiError ? error.message : 'Unable to revoke authorization.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   const handleCreateTarget = async (event: FormEvent) => {
     event.preventDefault();
@@ -209,6 +289,25 @@ export function TargetSuiteControls({
           <span>Save Suite Template</span>
         </Button>
 
+        {activeTarget ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              setAuthError(null);
+              setOpenPanel((prev) => (prev === 'authorization' ? 'none' : 'authorization'));
+            }}
+            aria-expanded={openPanel === 'authorization'}
+          >
+            {activeTarget.executionPermitted ? (
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+            ) : (
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-600" aria-hidden="true" />
+            )}
+            <span>Target Authorisation</span>
+          </Button>
+        ) : null}
+
         {canDeleteTarget ? (
           <Button
             variant="ghost"
@@ -282,8 +381,10 @@ export function TargetSuiteControls({
                 }}
                 className="w-full h-9 px-3 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
               >
-                <option value="authorised_external">Authorised External (Blocked Until Auth)</option>
+                <option value="authorised_external">Authorised External (Blocked Until Auth &amp; Approval)</option>
+                <option value="local_owned">Local Owned (Requires Approval Record)</option>
                 <option value="local_demo">Local Demo Sandbox (Permitted)</option>
+                <option value="blocked">Blocked (Never Assessable)</option>
               </select>
             </div>
 
@@ -429,6 +530,142 @@ export function TargetSuiteControls({
             </Button>
           </div>
         </form>
+      ) : null}
+      {openPanel === 'authorization' && activeTarget ? (
+        <div className="p-4 rounded-lg bg-[var(--surface-well)] border border-[var(--border)] space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold text-[var(--ink)]">
+                Target Authorisation — {activeTarget.name}
+              </h3>
+              <p className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                Classification: <span className="font-mono">{activeTarget.targetKind}</span> · State:{' '}
+                <span className="font-mono">{activeTarget.authorizationState}</span> · Execution:{' '}
+                <strong>{activeTarget.executionPermitted ? 'Permitted' : 'Blocked'}</strong>
+              </p>
+              {activeTarget.executionBlockedReason ? (
+                <p className="text-[11px] text-[var(--status-high)] mt-1">
+                  {activeTarget.executionBlockedReason}
+                </p>
+              ) : null}
+            </div>
+          </div>
+
+          {authRecords.length > 0 ? (
+            <div className="space-y-2">
+              {authRecords.map((rec) => (
+                <div
+                  key={rec.id}
+                  className="p-3 rounded-md bg-[var(--surface)] border border-[var(--border)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                >
+                  <div className="space-y-0.5">
+                    <div className="font-medium text-[var(--ink)]">
+                      {rec.scopeSummary}{' '}
+                      <span className="font-mono text-[var(--ink-muted)]">
+                        [{rec.effectiveStatus}]
+                      </span>
+                    </div>
+                    <div className="text-[var(--ink-muted)]">
+                      Engines: {rec.permittedEngines.join(', ')} · Identity verified:{' '}
+                      {rec.identityVerified ? 'yes' : 'no'} · Expires:{' '}
+                      {rec.validUntil ? rec.validUntil.slice(0, 10) : 'unspecified'}
+                    </div>
+                    {rec.evidenceReference ? (
+                      <div className="font-mono text-[var(--ink-muted)]">
+                        Evidence: {rec.evidenceReference}
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {rec.effectiveStatus === 'pending' ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={authBusy}
+                        onClick={() => void handleApproveAuth(rec.id)}
+                      >
+                        Approve
+                      </Button>
+                    ) : null}
+                    {rec.effectiveStatus !== 'revoked' ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={authBusy}
+                        onClick={() => void handleRevokeAuth(rec.id)}
+                      >
+                        Revoke
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+              <input
+                type="text"
+                value={revokeReason}
+                onChange={(e) => setRevokeReason(e.target.value)}
+                aria-label="Revocation reason"
+                placeholder="Reason for revocation"
+                className="w-full h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+              />
+            </div>
+          ) : (
+            <p className="text-[11px] text-[var(--ink-muted)]">
+              No explicit authorization records exist for this target yet.
+            </p>
+          )}
+
+          <form onSubmit={handleRecordAuthorization} className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2 border-t border-[var(--border-subtle)]">
+            <input
+              type="text"
+              value={authScope}
+              onChange={(e) => setAuthScope(e.target.value)}
+              placeholder="Permitted assessment scope summary"
+              aria-label="Permitted assessment scope summary"
+              className="h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+              required
+            />
+            <input
+              type="text"
+              value={authBasis}
+              onChange={(e) => setAuthBasis(e.target.value)}
+              placeholder="Authorization basis (required for external)"
+              aria-label="Authorization basis"
+              className="h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+            />
+            <input
+              type="text"
+              value={authEvidence}
+              onChange={(e) => setAuthEvidence(e.target.value)}
+              placeholder="Evidence reference / ticket / signed approval"
+              aria-label="Evidence reference"
+              className="h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+            />
+            <input
+              type="date"
+              value={authExpiry}
+              onChange={(e) => setAuthExpiry(e.target.value)}
+              aria-label="Authorization expiry date"
+              className="h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+            />
+            {authError ? (
+              <div
+                role="alert"
+                className="md:col-span-2 px-3 py-2 rounded-md border border-red-500/30 bg-red-500/10 text-xs text-[var(--status-critical)]"
+              >
+                {authError}
+              </div>
+            ) : null}
+            <div className="md:col-span-2 flex justify-end gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setOpenPanel('none')}>
+                Close
+              </Button>
+              <Button type="submit" variant="primary" size="sm" disabled={authBusy}>
+                Record Authorisation
+              </Button>
+            </div>
+          </form>
+        </div>
       ) : null}
     </div>
   );

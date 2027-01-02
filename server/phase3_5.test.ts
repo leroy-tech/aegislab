@@ -653,11 +653,11 @@ describe('Phase 3.5 Cross-Workspace Integrity and Information-Disclosure Remedia
         .all() as Array<{ id: string }>;
       assert.deepEqual(afterRollbackRows.map((r) => r.id), ['EVT-PRE-1', 'EVT-PRE-ORPHAN']);
 
-      // Apply real migrations 006, 007, 008, and 009 cleanly
+      // Apply real migrations 006, 007, 008, 009, and 010 cleanly
       const post = runMigrations(mConn.db, migDirFull);
-      assert.deepEqual(post.appliedVersions, ['006', '007', '008', '009']);
-      assert.equal(post.totalApplied, 9);
-      assert.equal(listUserTables(mConn.db).length, 27);
+      assert.deepEqual(post.appliedVersions, ['006', '007', '008', '009', '010']);
+      assert.equal(post.totalApplied, 10);
+      assert.equal(listUserTables(mConn.db).length, 28);
       assert.equal(mConn.db.prepare('PRAGMA foreign_key_check').all().length, 0);
       assert.deepEqual(
         (mConn.db.prepare('PRAGMA integrity_check').all() as Array<Record<string, unknown>>).map((r) => ({ ...r })),
@@ -667,7 +667,7 @@ describe('Phase 3.5 Cross-Workspace Integrity and Information-Disclosure Remedia
       // Existing 001-005 checksums and audit logs untouched
       const postPreChecksums = (
         mConn.db
-          .prepare("SELECT version, checksum_sha256 FROM schema_migrations WHERE version NOT IN ('006', '007', '008', '009') ORDER BY version")
+          .prepare("SELECT version, checksum_sha256 FROM schema_migrations WHERE version NOT IN ('006', '007', '008', '009', '010') ORDER BY version")
           .all() as Array<Record<string, unknown>>
       ).map((r) => ({ ...r }));
       assert.deepEqual(
@@ -708,11 +708,11 @@ describe('Phase 3.5 Cross-Workspace Integrity and Information-Disclosure Remedia
           .run(now);
       }, /UNIQUE constraint failed/);
 
-      // Append-only triggers (6) + Phase 3.6 cicd_webhook_events triggers (2) + Phase 4A/4A.1 native_test_results triggers (2) = 10
+      // Append-only triggers (6) + Phase 3.6 cicd_webhook_events triggers (2) + Phase 4A/4A.1 native_test_results triggers (2) + Stage 4B.1 target_authorizations triggers (2) = 12
       const triggerCount = (
         mConn.db.prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'trigger'").get() as { c: number }
       ).c;
-      assert.equal(triggerCount, 10);
+      assert.equal(triggerCount, 12);
     } finally {
       mConn.close();
       rmSync(migDir005, { recursive: true, force: true });

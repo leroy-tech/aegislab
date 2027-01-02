@@ -18,6 +18,7 @@ import {
   safeTimingEqual,
   SESSION_COOKIE_NAME,
 } from '../services/authService';
+import { OIDC_BINDING_COOKIE_NAME } from '../services/oidcService';
 import { appendServerAuditLog } from '../services/jobManager';
 
 export interface RequestAuthContext {
@@ -270,6 +271,74 @@ export function buildClearSessionCookieHeader(req: Request, config: ServerConfig
   return buildSessionCookieHeader('', req, config, 0);
 }
 
+export function buildOidcBindingCookieHeader(
+  rawBindingToken: string,
+  req: Request,
+  config: ServerConfig,
+  maxAgeSeconds = 600,
+): string {
+  const proto = getTrustedRequestProtocol(req, config);
+  const isHttps = config.isProduction || proto === 'https';
+  const parts = [
+    `${OIDC_BINDING_COOKIE_NAME}=${encodeURIComponent(rawBindingToken)}`,
+    'Path=/api/auth/oidc',
+    'HttpOnly',
+    `Max-Age=${maxAgeSeconds}`,
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (isHttps) {
+    parts.push('Secure', 'Partitioned');
+  }
+  return parts.join('; ');
+}
+
+export function buildClearOidcBindingCookieHeader(req: Request, config: ServerConfig): string {
+  return buildOidcBindingCookieHeader('', req, config, 0);
+}
+
+/**
+ * Bounded in-memory fixed-window rate limiter for authentication endpoints.
+ */
+export function createAuthRateLimiter(options: {
+  maxRequests: number;
+  windowMs: number;
+  keyPrefix?: string;
+}): RequestHandler {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  const MAX_KEYS = 10000;
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    if (buckets.size > MAX_KEYS) {
+      for (const [k, v] of buckets) {
+        if (v.resetAt <= now) buckets.delete(k);
+      }
+      if (buckets.size > MAX_KEYS) {
+        buckets.clear();
+      }
+    }
+    const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+    const key = `${options.keyPrefix ?? req.path}:${clientIp}`;
+    const existing = buckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      next();
+      return;
+    }
+    if (existing.count >= options.maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Too many authentication requests. Please retry shortly.',
+        code: 'RATE_LIMITED',
+      });
+      return;
+    }
+    existing.count += 1;
+    next();
+  };
+}
+
 export function getTrustedRequestHost(req: Request, config: ServerConfig): string {
   const forwardedHost = getTrustedForwardedHeaderValue(req, config, 'x-forwarded-host');
   if (forwardedHost && isValidHostHeaderValue(forwardedHost)) {
@@ -348,6 +417,13 @@ export function getActorLabel(req: Request): string {
   return 'unauthenticated-local-preview';
 }
 
+export function getActorUserId(req: Request): string | null {
+  if (req.auth?.authenticated && req.auth.user) {
+    return req.auth.user.id;
+  }
+  return null;
+}
+
 export function getRequestAuditWorkspaceId(req: Request): string | null {
   if (req.auth?.authenticated) {
     return req.auth.activeWorkspaceId ?? req.auth.user?.workspaceIds[0] ?? null;
@@ -402,7 +478,12 @@ export function attachAuthContext(db: DatabaseSync, config: ServerConfig): Reque
       return;
     }
 
-    const lookup = getSessionByRawToken(db, presented.token);
+    const lookup = getSessionByRawToken(
+      db,
+      presented.token,
+      undefined,
+      config.sessionIdleTimeoutMinutes ?? 30,
+    );
     if (lookup.status !== 'ok') {
       // Never silently downgrade a presented invalid/expired/revoked session.
       appendServerAuditLog(db, {
@@ -413,14 +494,25 @@ export function attachAuthContext(db: DatabaseSync, config: ServerConfig): Reque
         resourceId: lookup.status,
         details: `Rejected ${presented.source} session (${lookup.status}) on ${req.method} ${req.path}.`,
       });
+      const isExpired = lookup.status === 'expired' || lookup.status === 'idle_expired';
       res.status(401).json({
         error:
-          lookup.status === 'expired'
-            ? 'Your session has expired. Please sign in again.'
-            : lookup.status === 'revoked'
-              ? 'Your session has been revoked. Please sign in again.'
-              : 'Invalid session credentials.',
-        code: lookup.status === 'expired' ? 'SESSION_EXPIRED' : 'INVALID_SESSION',
+          lookup.status === 'idle_expired'
+            ? 'Your session timed out due to inactivity. Please sign in again.'
+            : lookup.status === 'expired'
+              ? 'Your session has expired. Please sign in again.'
+              : lookup.status === 'revoked'
+                ? 'Your session has been revoked. Please sign in again.'
+                : lookup.status === 'membership_revoked'
+                  ? 'Your workspace membership is no longer active. Please sign in again.'
+                  : lookup.status === 'user_disabled'
+                    ? 'Your user account is disabled.'
+                    : 'Invalid session credentials.',
+        code: isExpired
+          ? 'SESSION_EXPIRED'
+          : lookup.status === 'membership_revoked'
+            ? 'WORKSPACE_FORBIDDEN'
+            : 'INVALID_SESSION',
       });
       return;
     }

@@ -26,6 +26,8 @@ export interface AuthContextValue {
     displayName: string;
     role: UserRole;
   }) => Promise<AuthStatusResponse>;
+  switchWorkspace: (workspaceId: string) => Promise<AuthStatusResponse>;
+  rotateSession: () => Promise<AuthStatusResponse>;
   logout: () => Promise<void>;
   can: (permission: Permission) => boolean;
 }
@@ -89,6 +91,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [applyStatus],
   );
 
+  const switchWorkspace = useCallback(
+    async (workspaceId: string) => {
+      const next = await apiClient.switchWorkspace(workspaceId);
+      setSessionExpired(false);
+      applyStatus(next);
+      return next;
+    },
+    [applyStatus],
+  );
+
+  const rotateSession = useCallback(async () => {
+    const next = await apiClient.rotateSession();
+    setSessionExpired(false);
+    applyStatus(next);
+    return next;
+  }, [applyStatus]);
+
   const logout = useCallback(async () => {
     try {
       await apiClient.logout();
@@ -126,10 +145,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearSessionExpired: () => setSessionExpired(false),
       refreshAuth,
       signInDevLocal,
+      switchWorkspace,
+      rotateSession,
       logout,
       can,
     }),
-    [authStatus, loading, sessionExpired, refreshAuth, signInDevLocal, logout, can],
+    [
+      authStatus,
+      loading,
+      sessionExpired,
+      refreshAuth,
+      signInDevLocal,
+      switchWorkspace,
+      rotateSession,
+      logout,
+      can,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

@@ -21,9 +21,17 @@ export interface AuthSessionRecord {
   csrfToken: string;
   authProvider: 'oidc' | 'dev_local';
   expiresAt: string;
+  idleExpiresAt: string | null;
+  rotatedFromSessionId: string | null;
   revokedAt: string | null;
+  revocationReason: string | null;
   createdAt: string;
   lastSeenAt: string;
+}
+
+export function hashClientMetadata(raw: string | null | undefined): string | null {
+  if (!raw || !raw.trim()) return null;
+  return createHash('sha256').update(raw.trim(), 'utf8').digest('hex').slice(0, 32);
 }
 
 export class AuthServiceError extends Error {
@@ -122,6 +130,17 @@ export function ensureWorkspaceMembership(
   ).run(`wm-${randomUUID().slice(0, 8)}`, input.userId, input.workspaceId, input.role, new Date().toISOString());
 }
 
+export function getUserByIssuerSubject(
+  db: DatabaseSync,
+  issuer: string,
+  subject: string,
+): AuthUser | null {
+  const row = db
+    .prepare('SELECT * FROM auth_users WHERE issuer = ? AND subject = ?')
+    .get(issuer, subject) as Record<string, unknown> | undefined;
+  return row ? mapUserRow(db, row) : null;
+}
+
 export function upsertUser(
   db: DatabaseSync,
   input: {
@@ -132,29 +151,36 @@ export function upsertUser(
     globalRole: UserRole;
     workspaceId?: string;
     disabled?: boolean;
+    emailVerified?: boolean;
+    lastLoginAt?: string | null;
   },
 ): AuthUser {
   if (!isValidUserRole(input.globalRole)) {
     throw new AuthServiceError(400, 'INVALID_ROLE', 'Unsupported user role.');
   }
+  const normalizedIssuer = input.issuer.trim().replace(/\/+$/, '');
+  const normalizedSubject = input.subject.trim();
+  const normalizedEmail = input.email.trim().toLowerCase();
   const now = new Date().toISOString();
   const existing = db
-    .prepare('SELECT id FROM auth_users WHERE subject = ?')
-    .get(input.subject) as { id: string } | undefined;
+    .prepare('SELECT id FROM auth_users WHERE issuer = ? AND subject = ?')
+    .get(normalizedIssuer, normalizedSubject) as { id: string } | undefined;
 
   let userId: string;
   if (existing) {
     userId = existing.id;
     db.prepare(
       `UPDATE auth_users
-       SET issuer = ?, email = ?, display_name = ?, global_role = ?, disabled = ?, updated_at = ?
+       SET email = ?, display_name = ?, global_role = ?, disabled = ?, email_verified = ?,
+           last_login_at = COALESCE(?, last_login_at), updated_at = ?
        WHERE id = ?`,
     ).run(
-      input.issuer,
-      input.email.toLowerCase(),
+      normalizedEmail,
       input.displayName,
       input.globalRole,
       input.disabled ? 1 : 0,
+      input.emailVerified ? 1 : 0,
+      input.lastLoginAt ?? null,
       now,
       userId,
     );
@@ -162,16 +188,19 @@ export function upsertUser(
     userId = `usr-${randomUUID().slice(0, 8)}`;
     db.prepare(
       `INSERT INTO auth_users (
-         id, subject, issuer, email, display_name, global_role, disabled, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         id, subject, issuer, email, email_verified, display_name, global_role, disabled,
+         last_login_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       userId,
-      input.subject,
-      input.issuer,
-      input.email.toLowerCase(),
+      normalizedSubject,
+      normalizedIssuer,
+      normalizedEmail,
+      input.emailVerified ? 1 : 0,
       input.displayName,
       input.globalRole,
       input.disabled ? 1 : 0,
+      input.lastLoginAt ?? null,
       now,
       now,
     );
@@ -188,6 +217,90 @@ export function upsertUser(
   return getUserById(db, userId)!;
 }
 
+/**
+ * Resolves a verified OIDC identity strictly by (issuer, subject).
+ * Never links accounts automatically by email. If a different (issuer, subject)
+ * already owns the same email address, fails closed with 409 OIDC_ACCOUNT_COLLISION.
+ */
+export function resolveOidcUser(
+  db: DatabaseSync,
+  identity: {
+    issuer: string;
+    subject: string;
+    email: string;
+    emailVerified: true;
+    displayName: string;
+  },
+): AuthUser {
+  if (identity.emailVerified !== true) {
+    throw new AuthServiceError(
+      403,
+      'OIDC_EMAIL_UNVERIFIED',
+      'Email must be verified by the identity provider.',
+    );
+  }
+  const normalizedIssuer = identity.issuer.trim().replace(/\/+$/, '');
+  const normalizedSubject = identity.subject.trim();
+  const normalizedEmail = identity.email.trim().toLowerCase();
+  const now = new Date().toISOString();
+
+  const existing = db
+    .prepare('SELECT * FROM auth_users WHERE issuer = ? AND subject = ?')
+    .get(normalizedIssuer, normalizedSubject) as Record<string, unknown> | undefined;
+
+  if (existing) {
+    if (Boolean(existing.disabled)) {
+      throw new AuthServiceError(403, 'USER_DISABLED', 'User account is disabled.');
+    }
+    db.prepare(
+      `UPDATE auth_users
+       SET email = ?, email_verified = 1, display_name = ?, last_login_at = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(normalizedEmail, identity.displayName, now, now, String(existing.id));
+    return getUserById(db, String(existing.id))!;
+  }
+
+  const emailCollision = db
+    .prepare('SELECT id, issuer FROM auth_users WHERE LOWER(email) = ? LIMIT 1')
+    .get(normalizedEmail) as { id: string; issuer: string } | undefined;
+  if (emailCollision) {
+    appendServerAuditLog(db, {
+      workspaceId: null,
+      actor: 'system:oidc-flow',
+      action: 'oidc_account_collision_blocked',
+      resourceType: 'auth_user',
+      resourceId: emailCollision.id,
+      details: 'Blocked unsafe automatic account linking for a different issuer/subject sharing an existing email.',
+    });
+    throw new AuthServiceError(
+      409,
+      'OIDC_ACCOUNT_COLLISION',
+      'An account with this email already exists under a different identity provider subject. Automatic linking is disabled; contact a platform administrator.',
+    );
+  }
+
+  const created = upsertUser(db, {
+    issuer: normalizedIssuer,
+    subject: normalizedSubject,
+    email: normalizedEmail,
+    displayName: identity.displayName,
+    globalRole: 'readonly_auditor',
+    emailVerified: true,
+    lastLoginAt: now,
+  });
+
+  appendServerAuditLog(db, {
+    workspaceId: null,
+    actor: `oidc:${created.id}`,
+    action: 'oidc_user_provisioned',
+    resourceType: 'auth_user',
+    resourceId: created.id,
+    details: 'Provisioned new least-privilege readonly_auditor account from verified OIDC identity (awaiting explicit workspace membership).',
+  });
+
+  return created;
+}
+
 export function createSession(
   db: DatabaseSync,
   config: ServerConfig,
@@ -196,6 +309,11 @@ export function createSession(
     activeWorkspaceId: string;
     authProvider: 'oidc' | 'dev_local';
     ttlMinutesOverride?: number;
+    idleTimeoutMinutesOverride?: number;
+    rotatedFromSessionId?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    nowIso?: string;
   },
 ): { session: AuthSessionRecord; rawToken: string; csrfToken: string; user: AuthUser } {
   const user = getUserById(db, input.userId);
@@ -222,16 +340,25 @@ export function createSession(
   const tokenHash = hashSessionToken(rawToken);
   const csrfToken = randomBytes(32).toString('hex');
   const id = `ses-${randomUUID().slice(0, 12)}`;
-  const nowDate = new Date();
+  const nowDate = input.nowIso ? new Date(input.nowIso) : new Date();
   const ttlMinutes = input.ttlMinutesOverride ?? config.sessionTtlMinutes;
+  const idleMinutes = Math.min(
+    ttlMinutes,
+    input.idleTimeoutMinutesOverride ?? config.sessionIdleTimeoutMinutes ?? 30,
+  );
   const expiresAt = new Date(nowDate.getTime() + ttlMinutes * 60 * 1000).toISOString();
+  const idleExpiresAt = new Date(nowDate.getTime() + idleMinutes * 60 * 1000).toISOString();
   const createdAt = nowDate.toISOString();
+  const ipHash = hashClientMetadata(input.ipAddress);
+  const userAgentHash = hashClientMetadata(input.userAgent);
+  const rotatedFromSessionId = input.rotatedFromSessionId ?? null;
 
   db.prepare(
     `INSERT INTO auth_sessions (
        id, user_id, active_workspace_id, token_hash, csrf_token, auth_provider,
-       expires_at, revoked_at, created_at, last_seen_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+       expires_at, idle_expires_at, rotated_from_session_id, revoked_at, revocation_reason,
+       ip_hash, user_agent_hash, created_at, last_seen_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
   ).run(
     id,
     user.id,
@@ -240,6 +367,10 @@ export function createSession(
     csrfToken,
     input.authProvider,
     expiresAt,
+    idleExpiresAt,
+    rotatedFromSessionId,
+    ipHash,
+    userAgentHash,
     createdAt,
     createdAt,
   );
@@ -247,10 +378,12 @@ export function createSession(
   appendServerAuditLog(db, {
     workspaceId: input.activeWorkspaceId,
     actor: `${user.globalRole}:${user.id}`,
-    action: 'auth_session_created',
+    action: rotatedFromSessionId ? 'auth_session_rotated' : 'auth_session_created',
     resourceType: 'auth_session',
     resourceId: id,
-    details: `Created ${input.authProvider} session for user ${user.id} in workspace ${input.activeWorkspaceId}.`,
+    details: rotatedFromSessionId
+      ? `Rotated ${input.authProvider} session from ${rotatedFromSessionId} for user ${user.id} in workspace ${input.activeWorkspaceId}.`
+      : `Created ${input.authProvider} session for user ${user.id} in workspace ${input.activeWorkspaceId}.`,
   });
 
   return {
@@ -261,7 +394,10 @@ export function createSession(
       csrfToken,
       authProvider: input.authProvider,
       expiresAt,
+      idleExpiresAt,
+      rotatedFromSessionId,
       revokedAt: null,
+      revocationReason: null,
       createdAt,
       lastSeenAt: createdAt,
     },
@@ -273,12 +409,13 @@ export function createSession(
 
 export type SessionLookupResult =
   | { status: 'ok'; session: AuthSessionRecord; user: AuthUser }
-  | { status: 'invalid' | 'revoked' | 'expired' | 'user_disabled' };
+  | { status: 'invalid' | 'revoked' | 'expired' | 'idle_expired' | 'user_disabled' | 'membership_revoked' };
 
 export function getSessionByRawToken(
   db: DatabaseSync,
   rawToken: string,
   nowIso?: string,
+  idleTimeoutMinutes = 30,
 ): SessionLookupResult {
   if (!rawToken || rawToken.length < 16) {
     return { status: 'invalid' };
@@ -294,26 +431,49 @@ export function getSessionByRawToken(
     return { status: 'revoked' };
   }
   const now = nowIso ?? new Date().toISOString();
-  if (String(row.expires_at) <= now) {
+  const expiresAt = String(row.expires_at);
+  if (expiresAt <= now) {
     return { status: 'expired' };
   }
+  const storedIdleExpiresAt = row.idle_expires_at ? String(row.idle_expires_at) : null;
+  if (storedIdleExpiresAt && storedIdleExpiresAt <= now) {
+    return { status: 'idle_expired' };
+  }
+
   const user = getUserById(db, String(row.user_id));
   if (!user || user.disabled) {
     return { status: 'user_disabled' };
   }
 
-  db.prepare('UPDATE auth_sessions SET last_seen_at = ? WHERE id = ?').run(now, String(row.id));
+  const activeWorkspaceId = String(row.active_workspace_id);
+  if (!canAccessWorkspace(user, activeWorkspaceId)) {
+    return { status: 'membership_revoked' };
+  }
+
+  const nowMs = new Date(now).getTime();
+  const absMs = new Date(expiresAt).getTime();
+  const nextIdleMs = Math.min(absMs, nowMs + Math.max(1, idleTimeoutMinutes) * 60 * 1000);
+  const nextIdleExpiresAt = new Date(nextIdleMs).toISOString();
+
+  db.prepare('UPDATE auth_sessions SET last_seen_at = ?, idle_expires_at = ? WHERE id = ?').run(
+    now,
+    nextIdleExpiresAt,
+    String(row.id),
+  );
 
   return {
     status: 'ok',
     session: {
       id: String(row.id),
       userId: String(row.user_id),
-      activeWorkspaceId: String(row.active_workspace_id),
+      activeWorkspaceId,
       csrfToken: String(row.csrf_token),
       authProvider: String(row.auth_provider) as 'oidc' | 'dev_local',
-      expiresAt: String(row.expires_at),
+      expiresAt,
+      idleExpiresAt: nextIdleExpiresAt,
+      rotatedFromSessionId: row.rotated_from_session_id ? String(row.rotated_from_session_id) : null,
       revokedAt: null,
+      revocationReason: null,
       createdAt: String(row.created_at),
       lastSeenAt: now,
     },
@@ -325,6 +485,7 @@ export function revokeSession(
   db: DatabaseSync,
   sessionId: string,
   actorLabel: string,
+  reason = 'logout',
 ): boolean {
   const existing = db
     .prepare('SELECT id, active_workspace_id, revoked_at FROM auth_sessions WHERE id = ?')
@@ -332,17 +493,103 @@ export function revokeSession(
   if (!existing) return false;
   if (!existing.revoked_at) {
     const now = new Date().toISOString();
-    db.prepare('UPDATE auth_sessions SET revoked_at = ? WHERE id = ?').run(now, sessionId);
+    db.prepare('UPDATE auth_sessions SET revoked_at = ?, revocation_reason = ? WHERE id = ?').run(
+      now,
+      reason,
+      sessionId,
+    );
     appendServerAuditLog(db, {
       workspaceId: existing.active_workspace_id,
       actor: actorLabel,
-      action: 'auth_logout',
+      action: reason === 'logout' ? 'auth_logout' : 'auth_session_revoked',
       resourceType: 'auth_session',
       resourceId: sessionId,
-      details: `Revoked active session on logout in workspace ${existing.active_workspace_id}.`,
+      details: `Revoked session (${reason}) in workspace ${existing.active_workspace_id}.`,
     });
   }
   return true;
+}
+
+export function revokeAllSessionsForUser(
+  db: DatabaseSync,
+  userId: string,
+  actorLabel: string,
+  reason: string,
+): number {
+  const now = new Date().toISOString();
+  const result = db
+    .prepare(
+      'UPDATE auth_sessions SET revoked_at = ?, revocation_reason = ? WHERE user_id = ? AND revoked_at IS NULL',
+    )
+    .run(now, reason, userId);
+  const count = Number(result.changes ?? 0);
+  if (count > 0) {
+    appendServerAuditLog(db, {
+      workspaceId: null,
+      actor: actorLabel,
+      action: 'auth_sessions_mass_revoked',
+      resourceType: 'auth_user',
+      resourceId: userId,
+      details: `Revoked ${count} active session(s) for user ${userId} (reason=${reason}).`,
+    });
+  }
+  return count;
+}
+
+export function rotateSession(
+  db: DatabaseSync,
+  config: ServerConfig,
+  input: {
+    previousSession: AuthSessionRecord;
+    nextWorkspaceId?: string;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    actorLabel?: string;
+  },
+): { session: AuthSessionRecord; rawToken: string; csrfToken: string; user: AuthUser } {
+  const targetWorkspaceId = (input.nextWorkspaceId ?? input.previousSession.activeWorkspaceId).trim();
+  const actor = input.actorLabel ?? `user:${input.previousSession.userId}`;
+  const created = createSession(db, config, {
+    userId: input.previousSession.userId,
+    activeWorkspaceId: targetWorkspaceId,
+    authProvider: input.previousSession.authProvider,
+    rotatedFromSessionId: input.previousSession.id,
+    ipAddress: input.ipAddress,
+    userAgent: input.userAgent,
+  });
+  revokeSession(db, input.previousSession.id, actor, 'rotated');
+  return created;
+}
+
+export function switchSessionWorkspace(
+  db: DatabaseSync,
+  config: ServerConfig,
+  input: {
+    session: AuthSessionRecord;
+    user: AuthUser;
+    workspaceId: string;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  },
+) {
+  const wsId = input.workspaceId.trim();
+  if (!wsId) {
+    throw new AuthServiceError(400, 'WORKSPACE_REQUIRED', 'workspaceId is required.');
+  }
+  if (!canAccessWorkspace(input.user, wsId)) {
+    throw new AuthServiceError(
+      403,
+      'WORKSPACE_FORBIDDEN',
+      'User does not hold verified membership in the requested workspace.',
+    );
+  }
+  return rotateSession(db, config, {
+    previousSession: input.session,
+    nextWorkspaceId: wsId,
+    ipAddress: input.ipAddress,
+    userAgent: input.userAgent,
+    actorLabel: `${input.user.globalRole}:${input.user.id}`,
+  });
 }
 
 export function updateUserRole(
@@ -377,6 +624,13 @@ export function updateUserRole(
     now,
     target.id,
   );
+  // Revoke existing sessions on privilege change so the next request re-authenticates cleanly.
+  revokeAllSessionsForUser(
+    db,
+    target.id,
+    `${input.actorUser.globalRole}:${input.actorUser.id}`,
+    'global_role_changed',
+  );
   appendServerAuditLog(db, {
     workspaceId: null,
     actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
@@ -384,6 +638,53 @@ export function updateUserRole(
     resourceType: 'auth_user',
     resourceId: target.id,
     details: `Changed global role of ${target.id} from ${target.globalRole} to ${input.nextRole} without altering workspace memberships.`,
+  });
+  return getUserById(db, target.id)!;
+}
+
+export function setUserDisabled(
+  db: DatabaseSync,
+  input: {
+    actorUser: AuthUser;
+    targetUserId: string;
+    disabled: boolean;
+  },
+): AuthUser {
+  if (input.actorUser.globalRole !== 'platform_admin') {
+    throw new AuthServiceError(403, 'FORBIDDEN', 'Only platform administrators can enable or disable users.');
+  }
+  if (input.actorUser.id === input.targetUserId && input.disabled) {
+    throw new AuthServiceError(
+      403,
+      'SELF_DISABLE_FORBIDDEN',
+      'Users cannot disable their own account.',
+    );
+  }
+  const target = getUserById(db, input.targetUserId);
+  if (!target) {
+    throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
+  }
+  const now = new Date().toISOString();
+  db.prepare('UPDATE auth_users SET disabled = ?, updated_at = ? WHERE id = ?').run(
+    input.disabled ? 1 : 0,
+    now,
+    target.id,
+  );
+  if (input.disabled) {
+    revokeAllSessionsForUser(
+      db,
+      target.id,
+      `${input.actorUser.globalRole}:${input.actorUser.id}`,
+      'user_disabled',
+    );
+  }
+  appendServerAuditLog(db, {
+    workspaceId: null,
+    actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
+    action: input.disabled ? 'auth_user_disabled' : 'auth_user_enabled',
+    resourceType: 'auth_user',
+    resourceId: target.id,
+    details: `${input.disabled ? 'Disabled' : 'Enabled'} user account ${target.id}.`,
   });
   return getUserById(db, target.id)!;
 }
@@ -423,6 +724,12 @@ export function setWorkspaceMembershipRole(
     workspaceId: input.workspaceId,
     role: input.role,
   });
+  revokeAllSessionsForUser(
+    db,
+    target.id,
+    `${input.actorUser.globalRole}:${input.actorUser.id}`,
+    'workspace_role_changed',
+  );
   appendServerAuditLog(db, {
     workspaceId: input.workspaceId,
     actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
@@ -430,6 +737,46 @@ export function setWorkspaceMembershipRole(
     resourceType: 'workspace_membership',
     resourceId: `${input.workspaceId}:${target.id}`,
     details: `Set workspace role of ${target.id} in ${input.workspaceId} to ${input.role}.`,
+  });
+  return getUserById(db, target.id)!;
+}
+
+export function removeWorkspaceMembership(
+  db: DatabaseSync,
+  input: {
+    actorUser: AuthUser;
+    workspaceId: string;
+    targetUserId: string;
+  },
+): AuthUser {
+  if (input.actorUser.globalRole !== 'platform_admin') {
+    throw new AuthServiceError(
+      403,
+      'FORBIDDEN',
+      'Only platform administrators can remove workspace memberships.',
+    );
+  }
+  const target = getUserById(db, input.targetUserId);
+  if (!target) {
+    throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
+  }
+  db.prepare('DELETE FROM workspace_memberships WHERE user_id = ? AND workspace_id = ?').run(
+    target.id,
+    input.workspaceId,
+  );
+  revokeAllSessionsForUser(
+    db,
+    target.id,
+    `${input.actorUser.globalRole}:${input.actorUser.id}`,
+    'workspace_membership_revoked',
+  );
+  appendServerAuditLog(db, {
+    workspaceId: input.workspaceId,
+    actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
+    action: 'workspace_membership_removed',
+    resourceType: 'workspace_membership',
+    resourceId: `${input.workspaceId}:${target.id}`,
+    details: `Removed membership of ${target.id} from workspace ${input.workspaceId}.`,
   });
   return getUserById(db, target.id)!;
 }
@@ -476,8 +823,8 @@ export function createDevLocalSession(
   const subject = `dev-local:${normalizedEmail}`;
 
   const existing = db
-    .prepare('SELECT * FROM auth_users WHERE subject = ?')
-    .get(subject) as Record<string, unknown> | undefined;
+    .prepare('SELECT * FROM auth_users WHERE issuer = ? AND subject = ?')
+    .get('urn:aegislab:dev-local', subject) as Record<string, unknown> | undefined;
 
   let user: AuthUser;
   if (existing) {

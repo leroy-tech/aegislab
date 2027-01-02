@@ -30,6 +30,8 @@ import type {
   RiskSeverity,
   SentinelCaseRecord,
   SentinelCaseStatus,
+  TargetAuthorizationRecord,
+  TargetKind,
   TargetRecord,
   WorkspaceRecord,
 } from '../../types/domain';
@@ -155,13 +157,57 @@ export const apiClient = {
     requestJson<{ loggedOut: boolean }>('/api/auth/logout', {
       method: 'POST',
     }),
+  startOidcLogin: (returnTo = '/') =>
+    requestJson<{ authorizationEndpoint: string; codeChallengeMethod: string; expiresAt: string }>(
+      `/api/auth/oidc/login?returnTo=${encodeURIComponent(returnTo)}`,
+    ),
+  switchWorkspace: (workspaceId: string) =>
+    requestJson<AuthStatusResponse>('/api/auth/switch-workspace', {
+      method: 'POST',
+      body: JSON.stringify({ workspaceId }),
+    }),
+  rotateSession: () =>
+    requestJson<AuthStatusResponse>('/api/auth/rotate-session', {
+      method: 'POST',
+    }),
   listUsers: () => requestJson<{ users: AuthUser[] }>('/api/auth/users'),
   updateUserRole: (userId: string, role: import('../../utils/authPolicy').UserRole) =>
     requestJson<{ user: AuthUser }>(`/api/auth/users/${encodeURIComponent(userId)}/role`, {
       method: 'PATCH',
       body: JSON.stringify({ role }),
     }),
+  setUserDisabled: (userId: string, disabled: boolean) =>
+    requestJson<{ user: AuthUser }>(`/api/auth/users/${encodeURIComponent(userId)}/disabled`, {
+      method: 'PATCH',
+      body: JSON.stringify({ disabled }),
+    }),
   getWorkspaces: () => requestJson<{ workspaces: WorkspaceRecord[] }>('/api/workspaces'),
+  createWorkspace: (payload: {
+    slug: string;
+    name: string;
+    defaultOperatingMode: OperatingMode;
+  }) =>
+    requestJson<{ workspace: WorkspaceRecord }>('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  setWorkspaceMemberRole: (
+    workspaceId: string,
+    userId: string,
+    role: import('../../utils/authPolicy').UserRole,
+  ) =>
+    requestJson<{ user: AuthUser }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ role }),
+      },
+    ),
+  removeWorkspaceMember: (workspaceId: string, userId: string) =>
+    requestJson<{ user: AuthUser }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' },
+    ),
   getEngines: () =>
     requestJson<{
       engines: EngineDescriptor[];
@@ -187,7 +233,7 @@ export const apiClient = {
   getTargets: () => requestJson<{ targets: TargetRecord[] }>('/api/targets'),
   createTarget: (payload: {
     name: string;
-    targetKind: 'local_demo' | 'authorised_external';
+    targetKind: TargetKind;
     endpointReference: string;
     modelFamily: string;
     description: string;
@@ -201,6 +247,42 @@ export const apiClient = {
     requestJson<{ deleted: boolean; id: string }>(`/api/targets/${encodeURIComponent(targetId)}`, {
       method: 'DELETE',
     }),
+  getTargetAuthorizations: (targetId: string) =>
+    requestJson<{ authorizations: TargetAuthorizationRecord[] }>(
+      `/api/targets/${encodeURIComponent(targetId)}/authorizations`,
+    ),
+  createTargetAuthorization: (
+    targetId: string,
+    payload: {
+      scopeSummary: string;
+      authorizationBasis?: string;
+      evidenceReference?: string;
+      permittedEngines?: EngineId[];
+      permittedCategories?: string[];
+      validFrom?: string;
+      validUntil?: string | null;
+    },
+  ) =>
+    requestJson<{ authorization: TargetAuthorizationRecord }>(
+      `/api/targets/${encodeURIComponent(targetId)}/authorizations`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  approveTargetAuthorization: (authId: string) =>
+    requestJson<{ authorization: TargetAuthorizationRecord }>(
+      `/api/target-authorizations/${encodeURIComponent(authId)}/approve`,
+      { method: 'POST' },
+    ),
+  revokeTargetAuthorization: (authId: string, reason: string) =>
+    requestJson<{ authorization: TargetAuthorizationRecord }>(
+      `/api/target-authorizations/${encodeURIComponent(authId)}/revoke`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      },
+    ),
   getJobs: () => requestJson<{ jobs: AssessmentJobRecord[] }>('/api/jobs'),
   createJob: (payload: {
     targetId: string;
@@ -268,6 +350,9 @@ export const apiClient = {
     category?: string;
     engineId?: string;
     jobId?: string;
+    limit?: number;
+    offset?: number;
+    cursor?: string;
   }) => {
     const params = new URLSearchParams();
     if (filters?.q) params.set('q', filters.q);
@@ -276,8 +361,22 @@ export const apiClient = {
     if (filters?.category) params.set('category', filters.category);
     if (filters?.engineId) params.set('engineId', filters.engineId);
     if (filters?.jobId) params.set('jobId', filters.jobId);
+    if (filters?.limit !== undefined) params.set('limit', String(filters.limit));
+    if (filters?.offset !== undefined) params.set('offset', String(filters.offset));
+    if (filters?.cursor) params.set('cursor', filters.cursor);
     const qs = params.toString();
-    return requestJson<{ findings: NormalizedFinding[] }>(`/api/findings${qs ? `?${qs}` : ''}`);
+    return requestJson<{
+      findings: NormalizedFinding[];
+      pagination?: {
+        totalCount: number;
+        returnedCount: number;
+        limit: number;
+        offset: number;
+        hasMore: boolean;
+        truncated: boolean;
+        nextCursor: string | null;
+      };
+    }>(`/api/findings${qs ? `?${qs}` : ''}`);
   },
   getFinding: (findingId: string) =>
     requestJson<{ finding: NormalizedFinding }>(`/api/findings/${encodeURIComponent(findingId)}`),
@@ -300,6 +399,9 @@ export const apiClient = {
     findingId?: string;
     owner?: string;
     q?: string;
+    limit?: number;
+    offset?: number;
+    cursor?: string;
   }) => {
     const params = new URLSearchParams();
     if (filters?.status) params.set('status', filters.status);
@@ -307,10 +409,22 @@ export const apiClient = {
     if (filters?.findingId) params.set('findingId', filters.findingId);
     if (filters?.owner) params.set('owner', filters.owner);
     if (filters?.q) params.set('q', filters.q);
+    if (filters?.limit !== undefined) params.set('limit', String(filters.limit));
+    if (filters?.offset !== undefined) params.set('offset', String(filters.offset));
+    if (filters?.cursor) params.set('cursor', filters.cursor);
     const qs = params.toString();
-    return requestJson<{ remediations: RemediationItemRecord[] }>(
-      `/api/remediations${qs ? `?${qs}` : ''}`,
-    );
+    return requestJson<{
+      remediations: RemediationItemRecord[];
+      pagination?: {
+        totalCount: number;
+        returnedCount: number;
+        limit: number;
+        offset: number;
+        hasMore: boolean;
+        truncated: boolean;
+        nextCursor: string | null;
+      };
+    }>(`/api/remediations${qs ? `?${qs}` : ''}`);
   },
   getRemediation: (remediationId: string) =>
     requestJson<{ remediation: RemediationItemRecord }>(

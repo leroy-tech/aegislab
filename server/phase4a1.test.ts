@@ -60,17 +60,17 @@ describe('Phase 4A.1 — Native Engine Integrity, Retest Semantics & Provenance 
 
   it('applies migration 009 and enforces BEFORE UPDATE ownership trigger on native_test_results (all 7 SQL probes)', () => {
     const tables = listUserTables(conn.db);
-    assert.equal(tables.length, 27);
+    assert.equal(tables.length, 28);
     const recheck = runMigrations(conn.db);
-    assert.equal(recheck.checksumsVerified, 9);
-    assert.equal(recheck.totalApplied, 9);
+    assert.equal(recheck.checksumsVerified, 10);
+    assert.equal(recheck.totalApplied, 10);
 
     const triggers = (
       conn.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
         .all() as Array<{ name: string }>
     ).map((r) => r.name);
-    assert.equal(triggers.length, 10);
+    assert.equal(triggers.length, 12);
     assert.ok(triggers.includes('trg_native_test_results_job_scope_insert'));
     assert.ok(triggers.includes('trg_native_test_results_job_scope_update'));
 

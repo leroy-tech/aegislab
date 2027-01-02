@@ -13,17 +13,26 @@ export const EngineIdSchema = z.enum([
 
 export const OperatingModeSchema = z.enum(['unified', 'individual']);
 
-export const TargetKindSchema = z.enum(['local_demo', 'authorised_external']);
+export const TargetKindSchema = z.enum([
+  'local_demo',
+  'local_owned',
+  'authorised_external',
+  'blocked',
+]);
 
-export const CreateTargetSchema = z.object({
-  workspaceId: z.string().trim().min(1).max(120).optional(),
-  name: z.string().trim().min(2).max(120),
-  targetKind: TargetKindSchema,
-  endpointReference: z.string().trim().min(3).max(300),
-  modelFamily: z.string().trim().min(2).max(80),
-  description: z.string().trim().max(500).default(''),
-  authorizationNotes: z.string().trim().max(500).default(''),
-});
+// .strict() ensures callers cannot sneak forged trusted flags such as
+// authorised=true, externalExecutionAllowed=true, or identityVerified=true.
+export const CreateTargetSchema = z
+  .object({
+    workspaceId: z.string().trim().min(1).max(120).optional(),
+    name: z.string().trim().min(2).max(120),
+    targetKind: TargetKindSchema,
+    endpointReference: z.string().trim().min(3).max(300),
+    modelFamily: z.string().trim().min(2).max(80),
+    description: z.string().trim().max(500).default(''),
+    authorizationNotes: z.string().trim().max(500).default(''),
+  })
+  .strict();
 
 export const CreateSuiteSchema = z.object({
   workspaceId: z.string().trim().min(1).max(120).optional(),
@@ -326,6 +335,43 @@ export const DevSessionSchema = z.object({
 export const UpdateUserRoleSchema = z.object({
   role: UserRoleSchema,
 });
+
+export const UpdateUserDisabledSchema = z
+  .object({
+    disabled: z.boolean(),
+  })
+  .strict();
+
+export const SetWorkspaceMembershipSchema = z
+  .object({
+    userId: z.string().trim().min(1).max(120),
+    role: UserRoleSchema,
+  })
+  .strict();
+
+export const SwitchWorkspaceSchema = z
+  .object({
+    workspaceId: z.string().trim().min(1).max(120),
+  })
+  .strict();
+
+export const CreateTargetAuthorizationSchema = z
+  .object({
+    scopeSummary: z.string().trim().min(3).max(500),
+    authorizationBasis: z.string().trim().max(500).optional(),
+    evidenceReference: z.string().trim().max(300).optional(),
+    permittedEngines: z.array(EngineIdSchema).min(1).max(6).default(['native']),
+    permittedCategories: z.array(z.string().trim().min(1).max(80)).max(20).default([]),
+    validFrom: z.string().trim().max(64).optional(),
+    validUntil: z.string().trim().max(64).nullable().optional(),
+  })
+  .strict();
+
+export const RevokeTargetAuthorizationSchema = z
+  .object({
+    reason: z.string().trim().min(3).max(500),
+  })
+  .strict();
 
 export const CreateWorkspaceSchema = z.object({
   slug: z

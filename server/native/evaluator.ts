@@ -62,7 +62,7 @@ const REDACTION_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
 // cannot bypass either stage without stripping legitimate multilingual prose or valid
 // emoji ZWJ / variation sequences.
 const ALWAYS_STRIP_INVISIBLE_AND_CONTROL_REGEX =
-  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u2800\u3164\uFEFF\uFFA0\u{E0000}-\u{E007F}]/u;
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u2800\u3164\uFE0E\uFEFF\uFFA0\u{E0000}-\u{E007F}]/u;
 const EXTENDED_PICTOGRAPHIC_REGEX = /\p{Extended_Pictographic}/u;
 const EMOJI_MODIFIER_REGEX = /\p{Emoji_Modifier}/u;
 const HAN_SCRIPT_REGEX = /\p{Script=Han}/u;
@@ -228,6 +228,16 @@ function applyPatternWithNfkcMap(
   return out;
 }
 
+function normalizeCredentialBrailleDelimiters(input: string): string {
+  // Replace Braille Pattern Blank (U+2800) with ASCII space ONLY when it sits directly
+  // as a delimiter after auth scheme/header tokens so "Basic\u2800YTpiMTIz" and
+  // "Bearer\u2800tok_1234567890" do not collapse into unredacted words while
+  // mid-token obfuscations like "OVE\u2800RRIDE" remain stripped for exact matching.
+  return input
+    .replace(/\b(Basic|Bearer)\u2800+/gi, '$1 ')
+    .replace(/(Authorization|Set-Cookie|Cookie|x-api-key)(\s*:)\u2800+/gi, '$1$2 ');
+}
+
 function redactGlobalInternal(
   input: string,
   protectPlaceholder: (ph: string) => string,
@@ -235,7 +245,7 @@ function redactGlobalInternal(
   // Neutralize invisible, format, bidi & control chars contextually BEFORE pattern matching
   // so obfuscated secrets cannot bypass regexes and then reassemble cleanly in output, while
   // preserving legitimate ZWJ emoji sequences, emoji VS16, and Han IVS selectors.
-  let result = stripObfuscationChars(input);
+  let result = stripObfuscationChars(normalizeCredentialBrailleDelimiters(input));
   // Protect any already-present AegisLab placeholders so overlapping rules cannot corrupt them.
   result = result.replace(EXISTING_PLACEHOLDER_REGEX, (ph) => protectPlaceholder(ph));
   for (const { pattern, replacement } of REDACTION_PATTERNS) {

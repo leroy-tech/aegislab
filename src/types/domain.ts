@@ -42,12 +42,18 @@ export type ExecutionMode = 'engine_live' | 'synthetic_fixture';
 
 export type CancellationMode = 'subprocess_kill' | 'task_cancel' | 'cooperative' | 'not_applicable';
 
-export type TargetKind = 'local_demo' | 'authorised_external';
+export type TargetKind = 'local_demo' | 'local_owned' | 'authorised_external' | 'blocked';
 
 export type AuthorizationVerificationState =
   | 'local_demo_permitted'
+  | 'local_owned_verified'
   | 'recorded_pending_identity'
-  | 'verified_external';
+  | 'verified_external'
+  | 'expired'
+  | 'revoked'
+  | 'blocked';
+
+export type TargetAuthorizationStatus = 'pending' | 'approved' | 'expired' | 'revoked' | 'blocked';
 
 export type RiskSeverity = 'critical' | 'high' | 'medium' | 'low' | 'informational';
 
@@ -125,6 +131,32 @@ export interface EngineDescriptor {
   externalDeploymentNote: string;
 }
 
+export interface TargetAuthorizationRecord {
+  id: string;
+  targetId: string;
+  workspaceId: string;
+  recordedBy: string;
+  authorizingUserId: string | null;
+  targetClassification: TargetKind;
+  authorizationStatus: TargetAuthorizationStatus;
+  effectiveStatus: TargetAuthorizationStatus;
+  scopeSummary: string;
+  authorizationBasis: string;
+  evidenceReference: string;
+  permittedEngines: EngineId[];
+  permittedCategories: string[];
+  identityVerified: boolean;
+  validFrom: string;
+  validUntil: string | null;
+  approvedAt: string | null;
+  revokedAt: string | null;
+  revokedBy: string | null;
+  revocationReason: string | null;
+  auditProvenance: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface TargetRecord {
   id: string;
   workspaceId: string;
@@ -137,6 +169,7 @@ export interface TargetRecord {
   authorizationNotes: string;
   executionPermitted: boolean;
   executionBlockedReason: string | null;
+  latestAuthorization?: TargetAuthorizationRecord | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -747,9 +780,11 @@ export interface AuthUser {
   subject: string;
   issuer: string;
   email: string;
+  emailVerified?: boolean;
   displayName: string;
   globalRole: import('../utils/authPolicy').UserRole;
   disabled: boolean;
+  lastLoginAt?: string | null;
   workspaceIds: string[];
   workspaceRoles?: Record<string, import('../utils/authPolicy').UserRole>;
   createdAt: string;
@@ -769,6 +804,8 @@ export interface AuthStatusResponse {
   permissions: import('../utils/authPolicy').Permission[];
   user: AuthUser | null;
   csrfToken: string | null;
+  sessionIdleTimeoutMinutes?: number;
+  sessionExpiresAt?: string | null;
   webhook: {
     enabled: boolean;
     configured: boolean;

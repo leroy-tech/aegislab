@@ -56,12 +56,12 @@ describe('Phase 4A Native AI Security Assessment Engine — Integration & Advers
 
   it('applies migration 008 cleanly, preserves checksums/FKs, and enforces workspace trigger on native_test_results', () => {
     const tables = listUserTables(conn.db);
-    assert.equal(tables.length, 27);
+    assert.equal(tables.length, 28);
     assert.ok(tables.includes('native_test_results'));
     assert.equal(conn.db.prepare('PRAGMA foreign_key_check').all().length, 0);
     const recheck = runMigrations(conn.db);
     assert.equal(recheck.appliedVersions.length, 0);
-    assert.equal(recheck.checksumsVerified, 9);
+    assert.equal(recheck.checksumsVerified, 10);
 
     // Seed second workspace and verify trigger rejects cross-workspace native_test_results insert
     const now = new Date().toISOString();

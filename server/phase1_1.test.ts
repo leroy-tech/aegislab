@@ -343,7 +343,7 @@ describe('Phase 1.1 — Express API integration (SSRF, 202 jobs, findings DTO, a
       auth: { configured: boolean; externalAssessmentsPermitted: boolean };
     };
     assert.equal(health.database.tableCount, 28);
-    assert.equal(health.database.migrationsApplied, 10);
+    assert.equal(health.database.migrationsApplied, 11);
     assert.equal(health.auth.configured, false);
     assert.equal(health.auth.externalAssessmentsPermitted, false);
 

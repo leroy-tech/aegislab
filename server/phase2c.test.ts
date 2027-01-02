@@ -89,7 +89,7 @@ describe('Phase 2C Sentinel, Research, CI/CD, and Governance workflows', () => {
     const { status, json } = await api('/api/health');
     assert.equal(status, 200);
     assert.equal(json.database.tableCount, 28);
-    assert.equal(json.database.migrationsApplied, 10);
+    assert.equal(json.database.migrationsApplied, 11);
     assert.equal(json.auth.configured, false);
     assert.equal(json.auth.externalAssessmentsPermitted, false);
   });

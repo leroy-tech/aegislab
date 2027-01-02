@@ -350,7 +350,7 @@ export function loadServerConfig(): ServerConfig {
   }
   if (oidcHasAllEnv) {
     configWarnings.push(
-      'OIDC environment variables are present, but auth.configured remains false until callback exchange, JWKS verification, and live IdP verification are implemented.',
+      'OIDC environment variables are present (Authorization Code + PKCE callback exchange and JWKS verification are implemented), but auth.configured remains false until live IdP verification is confirmed.',
     );
   }
   if (webhookInvalidConfigReason) {

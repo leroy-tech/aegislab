@@ -2,11 +2,31 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JSONWebKeySet, type JWTPayload } from 'jose';
 import type { ServerConfig } from '../config';
-import { safeOutboundFetch, type DnsLookupFn } from '../validation';
+import { withWriteTransaction } from '../db/tx';
+import { safeOutboundFetch, validateSafeExternalUrl, type DnsLookupFn } from '../validation';
 import { appendServerAuditLog } from './jobManager';
+import { parseStrictIsoTimestampMs } from './timestamp';
 
 export const OIDC_BINDING_COOKIE_NAME = 'aegislab_oidc_bind';
 export const OIDC_TRANSACTION_TTL_MS = 10 * 60 * 1000;
+const OIDC_REQUEST_TIMEOUT_MS = 8_000;
+const OIDC_MAX_JSON_BYTES = 64 * 1024;
+const OIDC_MAX_JWKS_BYTES = 256 * 1024;
+const OIDC_JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const OIDC_JWKS_REFRESH_COOLDOWN_MS = 10 * 1000;
+const OIDC_JWKS_CACHE_MAX_ENTRIES = 32;
+
+interface JwksCacheEntry {
+  jwks: JSONWebKeySet;
+  fetchedAt: number;
+  expiresAt: number;
+}
+
+const jwksCache = new Map<string, JwksCacheEntry>();
+
+export function clearOidcJwksCache(): void {
+  jwksCache.clear();
+}
 
 const ALLOWED_OIDC_SIGNING_ALGS = [
   'RS256',
@@ -96,6 +116,22 @@ export function sanitizeReturnTo(raw: unknown): string {
   }
 }
 
+function assertOidcConfigured(config: ServerConfig): void {
+  if (
+    !config.oidc.configured ||
+    !config.oidc.issuerUrl ||
+    !config.oidc.clientId ||
+    !config.oidc.clientSecret ||
+    !config.oidc.redirectUri
+  ) {
+    throw new OidcError(
+      503,
+      'OIDC_NOT_CONFIGURED',
+      'OIDC identity provider is not fully configured.',
+    );
+  }
+}
+
 function validateOidcEndpointUrl(
   rawUrl: string,
   config: ServerConfig,
@@ -127,16 +163,86 @@ function validateOidcEndpointUrl(
       `OIDC ${label} must use HTTPS.`,
     );
   }
+  if (!insecurePermitted && !validateSafeExternalUrl(parsed.toString())) {
+    throw new OidcError(
+      502,
+      'OIDC_INVALID_METADATA',
+      `OIDC ${label} targets a prohibited or unsafe network address.`,
+    );
+  }
   return parsed;
 }
 
-async function oidcFetch(
+async function readJsonWithLimit<T>(
+  resp: Response,
+  maxBytes: number,
+  label: string,
+): Promise<T> {
+  const contentLengthHeader = resp.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new OidcError(
+        502,
+        'OIDC_RESPONSE_TOO_LARGE',
+        `OIDC ${label} response exceeded maximum allowed size.`,
+      );
+    }
+  }
+
+  let text: string;
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new OidcError(
+            502,
+            'OIDC_RESPONSE_TOO_LARGE',
+            `OIDC ${label} response exceeded maximum allowed size.`,
+          );
+        }
+        chunks.push(value);
+      }
+    }
+    text = Buffer.concat(chunks, total).toString('utf8');
+  } else {
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new OidcError(
+        502,
+        'OIDC_RESPONSE_TOO_LARGE',
+        `OIDC ${label} response exceeded maximum allowed size.`,
+      );
+    }
+    text = buf.toString('utf8');
+  }
+
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new OidcError(502, 'OIDC_INVALID_METADATA', `OIDC ${label} returned malformed JSON.`);
+  }
+}
+
+async function oidcFetchJson<T>(
   url: string,
   init: RequestInit,
   config: ServerConfig,
-  options?: OidcClientOptions,
-): Promise<Response> {
-  const parsed = validateOidcEndpointUrl(url, config, 'endpoint', options);
+  options: OidcClientOptions | undefined,
+  params: {
+    label: string;
+    maxBytes: number;
+    onHttpError: (status: number) => OidcError;
+  },
+): Promise<T> {
+  const parsed = validateOidcEndpointUrl(url, config, params.label, options);
   const isLoopback =
     parsed.hostname === '127.0.0.1' ||
     parsed.hostname === 'localhost' ||
@@ -147,28 +253,36 @@ async function oidcFetch(
     (Boolean(options?.allowInsecureLoopbackForTest) || Boolean(config.oidc.allowInsecureHttp));
 
   const timeoutController = new AbortController();
-  const timer = setTimeout(() => timeoutController.abort(), 8000);
+  const timer = setTimeout(() => timeoutController.abort(), OIDC_REQUEST_TIMEOUT_MS);
   try {
     const reqInit: RequestInit = {
       ...init,
       redirect: 'manual',
       signal: init.signal ?? timeoutController.signal,
     };
+    let resp: Response;
     if (useTestLoopbackFetch) {
       const fn = options?.fetchFn ?? fetch;
-      const resp = await fn(parsed.toString(), reqInit);
-      if (resp.status >= 300 && resp.status < 400) {
-        throw new OidcError(502, 'OIDC_REDIRECT_REJECTED', 'Unexpected redirect from OIDC provider endpoint.');
-      }
-      return resp;
+      resp = await fn(parsed.toString(), reqInit);
+    } else {
+      resp = await safeOutboundFetch(parsed.toString(), reqInit, {
+        fetchFn: options?.fetchFn,
+        lookupFn: options?.lookupFn,
+        maxRedirects: 0,
+      });
     }
-    return await safeOutboundFetch(parsed.toString(), reqInit, {
-      fetchFn: options?.fetchFn,
-      lookupFn: options?.lookupFn,
-      maxRedirects: 2,
-    });
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new OidcError(502, 'OIDC_REDIRECT_REJECTED', 'Unexpected redirect from OIDC provider endpoint.');
+    }
+    if (!resp.ok) {
+      throw params.onHttpError(resp.status);
+    }
+    return await readJsonWithLimit<T>(resp, params.maxBytes, params.label);
   } catch (err) {
     if (err instanceof OidcError) throw err;
+    if (err instanceof Error && err.message.includes('Maximum redirect count exceeded')) {
+      throw new OidcError(502, 'OIDC_REDIRECT_REJECTED', 'Unexpected redirect from OIDC provider endpoint.');
+    }
     throw new OidcError(502, 'OIDC_PROVIDER_UNREACHABLE', 'Unable to reach OIDC identity provider endpoint.');
   } finally {
     clearTimeout(timer);
@@ -179,21 +293,22 @@ export async function discoverOidcMetadata(
   config: ServerConfig,
   options?: OidcClientOptions,
 ): Promise<OidcProviderMetadata> {
-  if (!config.oidc.configured || !config.oidc.issuerUrl || !config.oidc.clientId || !config.oidc.redirectUri) {
-    throw new OidcError(
-      503,
-      'OIDC_NOT_CONFIGURED',
-      'OIDC identity provider is not fully configured.',
-    );
-  }
-  const issuer = normalizeIssuer(config.oidc.issuerUrl);
+  assertOidcConfigured(config);
+  const issuer = normalizeIssuer(config.oidc.issuerUrl!);
   validateOidcEndpointUrl(issuer, config, 'issuer URL', options);
   const discoveryUrl = `${issuer}/.well-known/openid-configuration`;
-  const resp = await oidcFetch(discoveryUrl, { method: 'GET', headers: { Accept: 'application/json' } }, config, options);
-  if (!resp.ok) {
-    throw new OidcError(502, 'OIDC_DISCOVERY_FAILED', `OIDC discovery returned HTTP ${resp.status}.`);
-  }
-  const raw = (await resp.json()) as Partial<OidcProviderMetadata>;
+  const raw = await oidcFetchJson<Partial<OidcProviderMetadata>>(
+    discoveryUrl,
+    { method: 'GET', headers: { Accept: 'application/json' } },
+    config,
+    options,
+    {
+      label: 'discovery',
+      maxBytes: OIDC_MAX_JSON_BYTES,
+      onHttpError: (status) =>
+        new OidcError(502, 'OIDC_DISCOVERY_FAILED', `OIDC discovery returned HTTP ${status}.`),
+    },
+  );
   if (
     !raw ||
     typeof raw.issuer !== 'string' ||
@@ -218,14 +333,14 @@ export async function discoverOidcMetadata(
   validateOidcEndpointUrl(raw.jwks_uri, config, 'jwks_uri', options);
 
   if (
-    Array.isArray(raw.code_challenge_methods_supported) &&
-    raw.code_challenge_methods_supported.length > 0 &&
+    !Array.isArray(raw.code_challenge_methods_supported) ||
+    raw.code_challenge_methods_supported.length === 0 ||
     !raw.code_challenge_methods_supported.includes('S256')
   ) {
     throw new OidcError(
       502,
       'OIDC_PKCE_UNSUPPORTED',
-      'OIDC provider does not advertise required PKCE S256 support.',
+      'OIDC provider must explicitly advertise PKCE S256 support in code_challenge_methods_supported.',
     );
   }
 
@@ -240,11 +355,25 @@ export async function discoverOidcMetadata(
 }
 
 export function purgeExpiredOidcTransactions(db: DatabaseSync, nowIso?: string): number {
-  const cutoff = nowIso ?? new Date().toISOString();
-  const res = db
-    .prepare('DELETE FROM oidc_auth_transactions WHERE expires_at <= ? OR consumed_at IS NOT NULL')
-    .run(cutoff);
-  return Number(res.changes ?? 0);
+  const cutoffMs = nowIso !== undefined ? parseStrictIsoTimestampMs(nowIso) : Date.now();
+  if (cutoffMs === null) {
+    throw new OidcError(400, 'OIDC_INVALID_TIMESTAMP', 'Invalid cutoff timestamp for OIDC transaction purge.');
+  }
+  return withWriteTransaction(db, () => {
+    const rows = db
+      .prepare('SELECT state_hash, expires_at, consumed_at FROM oidc_auth_transactions')
+      .all() as Array<{ state_hash: string; expires_at: string; consumed_at: string | null }>;
+    const delStmt = db.prepare('DELETE FROM oidc_auth_transactions WHERE state_hash = ?');
+    let removed = 0;
+    for (const row of rows) {
+      const expMs = parseStrictIsoTimestampMs(row.expires_at);
+      if (row.consumed_at !== null || expMs === null || expMs <= cutoffMs) {
+        const res = delStmt.run(row.state_hash);
+        removed += Number(res.changes ?? 0);
+      }
+    }
+    return removed;
+  });
 }
 
 export async function startOidcLoginTransaction(
@@ -258,13 +387,7 @@ export async function startOidcLoginTransaction(
   stateHash: string;
   expiresAt: string;
 }> {
-  if (!config.oidc.configured || !config.oidc.issuerUrl || !config.oidc.clientId || !config.oidc.redirectUri) {
-    throw new OidcError(
-      503,
-      'OIDC_NOT_CONFIGURED',
-      'OIDC identity provider is not configured.',
-    );
-  }
+  assertOidcConfigured(config);
 
   const metadata = input?.metadata ?? (await discoverOidcMetadata(config, options));
   const nowMs = options?.nowMs ? options.nowMs() : Date.now();
@@ -298,10 +421,19 @@ export async function startOidcLoginTransaction(
     nowIso,
   );
 
+  const clientId = config.oidc.clientId;
+  const redirectUri = config.oidc.redirectUri;
+  if (!clientId || !redirectUri) {
+    throw new OidcError(
+      503,
+      'OIDC_NOT_CONFIGURED',
+      'OIDC authentication requires issuer URL, client ID, client secret, and redirect URI.',
+    );
+  }
   const authUrl = new URL(metadata.authorization_endpoint);
   authUrl.searchParams.set('response_type', 'code');
-  authUrl.searchParams.set('client_id', config.oidc.clientId);
-  authUrl.searchParams.set('redirect_uri', config.oidc.redirectUri);
+  authUrl.searchParams.set('client_id', clientId);
+  authUrl.searchParams.set('redirect_uri', redirectUri);
   authUrl.searchParams.set('scope', (config.oidc.scopes ?? ['openid', 'profile', 'email']).join(' '));
   authUrl.searchParams.set('state', state);
   authUrl.searchParams.set('nonce', nonce);
@@ -431,6 +563,49 @@ export async function verifyOidcIdToken(
   };
 }
 
+async function fetchAndCacheJwks(
+  jwksUri: string,
+  config: ServerConfig,
+  options: OidcClientOptions | undefined,
+  nowMs: number,
+): Promise<JSONWebKeySet> {
+  const jwks = await oidcFetchJson<JSONWebKeySet>(
+    jwksUri,
+    { method: 'GET', headers: { Accept: 'application/json' } },
+    config,
+    options,
+    {
+      label: 'jwks',
+      maxBytes: OIDC_MAX_JWKS_BYTES,
+      onHttpError: (status) =>
+        new OidcError(502, 'OIDC_JWKS_FETCH_FAILED', `Unable to fetch OIDC JWKS (HTTP ${status}).`),
+    },
+  );
+  if (!jwks || !Array.isArray(jwks.keys) || jwks.keys.length === 0) {
+    throw new OidcError(502, 'OIDC_JWKS_INVALID', 'OIDC provider returned an empty or invalid JWKS.');
+  }
+  if (jwksCache.size >= OIDC_JWKS_CACHE_MAX_ENTRIES && !jwksCache.has(jwksUri)) {
+    for (const [k, v] of jwksCache) {
+      if (v.expiresAt <= nowMs) jwksCache.delete(k);
+    }
+    if (jwksCache.size >= OIDC_JWKS_CACHE_MAX_ENTRIES) {
+      const oldestKey = jwksCache.keys().next().value;
+      if (oldestKey !== undefined) jwksCache.delete(oldestKey);
+    }
+  }
+  jwksCache.set(jwksUri, {
+    jwks,
+    fetchedAt: nowMs,
+    expiresAt: nowMs + OIDC_JWKS_CACHE_TTL_MS,
+  });
+  return jwks;
+}
+
+function jwksContainsKid(jwks: JSONWebKeySet, kid: string | undefined): boolean {
+  if (!kid) return true;
+  return jwks.keys.some((key) => typeof key.kid === 'string' && key.kid === kid);
+}
+
 export async function completeOidcCallback(
   db: DatabaseSync,
   config: ServerConfig,
@@ -442,9 +617,7 @@ export async function completeOidcCallback(
   },
   options?: OidcClientOptions,
 ): Promise<{ identity: VerifiedOidcIdentity; returnTo: string; stateHash: string }> {
-  if (!config.oidc.configured || !config.oidc.issuerUrl || !config.oidc.clientId || !config.oidc.clientSecret || !config.oidc.redirectUri) {
-    throw new OidcError(503, 'OIDC_NOT_CONFIGURED', 'OIDC identity provider is not configured.');
-  }
+  assertOidcConfigured(config);
   if (input.error) {
     throw new OidcError(401, 'OIDC_PROVIDER_ERROR', 'Identity provider declined the authentication request.');
   }
@@ -466,48 +639,53 @@ export async function completeOidcCallback(
   const nowMs = options?.nowMs ? options.nowMs() : Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
-  const txRow = db
-    .prepare('SELECT * FROM oidc_auth_transactions WHERE state_hash = ?')
-    .get(stateHash) as
-    | {
-        state_hash: string;
-        nonce: string;
-        code_verifier: string;
-        redirect_uri: string;
-        return_to: string;
-        browser_binding_hash: string;
-        expires_at: string;
-        consumed_at: string | null;
-      }
-    | undefined;
+  // Atomically validate and mark consumed BEFORE calling token endpoint so concurrent replays
+  // and offset/malformed expiry timestamps fail closed.
+  const txRow = withWriteTransaction(db, () => {
+    const row = db
+      .prepare('SELECT * FROM oidc_auth_transactions WHERE state_hash = ?')
+      .get(stateHash) as
+      | {
+          state_hash: string;
+          nonce: string;
+          code_verifier: string;
+          redirect_uri: string;
+          return_to: string;
+          browser_binding_hash: string;
+          expires_at: string;
+          consumed_at: string | null;
+        }
+      | undefined;
 
-  if (!txRow) {
-    throw new OidcError(401, 'OIDC_STATE_INVALID', 'Invalid or unknown OIDC state parameter.');
-  }
-  if (txRow.consumed_at) {
-    throw new OidcError(401, 'OIDC_STATE_REPLAYED', 'OIDC authentication state has already been used.');
-  }
-  if (txRow.expires_at <= nowIso) {
-    throw new OidcError(401, 'OIDC_STATE_EXPIRED', 'OIDC authentication transaction has expired.');
-  }
-  if (!constantTimeEqual(sha256Hex(binding), txRow.browser_binding_hash)) {
-    throw new OidcError(401, 'OIDC_BINDING_MISMATCH', 'OIDC browser binding verification failed.');
-  }
-  if (txRow.redirect_uri !== config.oidc.redirectUri) {
-    throw new OidcError(401, 'OIDC_REDIRECT_MISMATCH', 'OIDC redirect URI mismatch.');
-  }
+    if (!row) {
+      throw new OidcError(401, 'OIDC_STATE_INVALID', 'Invalid or unknown OIDC state parameter.');
+    }
+    if (row.consumed_at) {
+      throw new OidcError(401, 'OIDC_STATE_REPLAYED', 'OIDC authentication state has already been used.');
+    }
+    const expMs = parseStrictIsoTimestampMs(row.expires_at);
+    if (expMs === null || expMs <= nowMs) {
+      throw new OidcError(401, 'OIDC_STATE_EXPIRED', 'OIDC authentication transaction has expired.');
+    }
+    if (!constantTimeEqual(sha256Hex(binding), row.browser_binding_hash)) {
+      throw new OidcError(401, 'OIDC_BINDING_MISMATCH', 'OIDC browser binding verification failed.');
+    }
+    if (row.redirect_uri !== config.oidc.redirectUri) {
+      throw new OidcError(401, 'OIDC_REDIRECT_MISMATCH', 'OIDC redirect URI mismatch.');
+    }
 
-  // Atomically mark consumed BEFORE calling token endpoint so concurrent replays fail closed.
-  const consumed = db
-    .prepare(
-      `UPDATE oidc_auth_transactions
-       SET consumed_at = ?
-       WHERE state_hash = ? AND consumed_at IS NULL AND expires_at > ?`,
-    )
-    .run(nowIso, stateHash, nowIso);
-  if (Number(consumed.changes ?? 0) !== 1) {
-    throw new OidcError(401, 'OIDC_STATE_REPLAYED', 'OIDC authentication state has already been consumed.');
-  }
+    const consumed = db
+      .prepare(
+        `UPDATE oidc_auth_transactions
+         SET consumed_at = ?
+         WHERE state_hash = ? AND consumed_at IS NULL`,
+      )
+      .run(nowIso, stateHash);
+    if (Number(consumed.changes ?? 0) !== 1) {
+      throw new OidcError(401, 'OIDC_STATE_REPLAYED', 'OIDC authentication state has already been consumed.');
+    }
+    return row;
+  });
 
   const metadata = await discoverOidcMetadata(config, options);
 
@@ -515,11 +693,11 @@ export async function completeOidcCallback(
   tokenParams.set('grant_type', 'authorization_code');
   tokenParams.set('code', code);
   tokenParams.set('redirect_uri', txRow.redirect_uri);
-  tokenParams.set('client_id', config.oidc.clientId);
-  tokenParams.set('client_secret', config.oidc.clientSecret);
+  tokenParams.set('client_id', config.oidc.clientId!);
+  tokenParams.set('client_secret', config.oidc.clientSecret!);
   tokenParams.set('code_verifier', txRow.code_verifier);
 
-  const tokenResp = await oidcFetch(
+  const tokenJson = await oidcFetchJson<{ id_token?: unknown }>(
     metadata.token_endpoint,
     {
       method: 'POST',
@@ -531,36 +709,70 @@ export async function completeOidcCallback(
     },
     config,
     options,
+    {
+      label: 'token',
+      maxBytes: OIDC_MAX_JSON_BYTES,
+      onHttpError: (status) =>
+        new OidcError(401, 'OIDC_TOKEN_EXCHANGE_FAILED', `OIDC token exchange failed (HTTP ${status}).`),
+    },
   );
-  if (!tokenResp.ok) {
-    throw new OidcError(401, 'OIDC_TOKEN_EXCHANGE_FAILED', `OIDC token exchange failed (HTTP ${tokenResp.status}).`);
-  }
-  const tokenJson = (await tokenResp.json()) as { id_token?: unknown };
   if (typeof tokenJson.id_token !== 'string' || !tokenJson.id_token) {
     throw new OidcError(401, 'OIDC_INVALID_ID_TOKEN', 'OIDC token response omitted required id_token.');
   }
 
-  const jwksResp = await oidcFetch(
-    metadata.jwks_uri,
-    { method: 'GET', headers: { Accept: 'application/json' } },
-    config,
-    options,
-  );
-  if (!jwksResp.ok) {
-    throw new OidcError(502, 'OIDC_JWKS_FETCH_FAILED', `Unable to fetch OIDC JWKS (HTTP ${jwksResp.status}).`);
-  }
-  const jwks = (await jwksResp.json()) as JSONWebKeySet;
-  if (!jwks || !Array.isArray(jwks.keys) || jwks.keys.length === 0) {
-    throw new OidcError(502, 'OIDC_JWKS_INVALID', 'OIDC provider returned an empty or invalid JWKS.');
+  let tokenKid: string | undefined;
+  try {
+    const header = decodeProtectedHeader(tokenJson.id_token);
+    tokenKid = typeof header.kid === 'string' ? header.kid : undefined;
+  } catch {
+    throw new OidcError(401, 'OIDC_INVALID_ID_TOKEN', 'Malformed ID token header.');
   }
 
-  const identity = await verifyOidcIdToken(tokenJson.id_token, jwks, {
-    issuer: metadata.issuer,
-    clientId: config.oidc.clientId,
-    nonce: txRow.nonce,
-    maxClockSkewSeconds: config.oidc.maxClockSkewSeconds ?? 60,
-    currentDate: new Date(nowMs),
-  });
+  const cached = jwksCache.get(metadata.jwks_uri);
+  const cacheValid = Boolean(cached && cached.expiresAt > nowMs);
+  let jwks: JSONWebKeySet;
+  let usedCachedJwks = false;
+
+  if (cacheValid && cached) {
+    const cooldownElapsed = nowMs - cached.fetchedAt >= OIDC_JWKS_REFRESH_COOLDOWN_MS;
+    if (!jwksContainsKid(cached.jwks, tokenKid) && cooldownElapsed) {
+      jwks = await fetchAndCacheJwks(metadata.jwks_uri, config, options, nowMs);
+    } else {
+      jwks = cached.jwks;
+      usedCachedJwks = true;
+    }
+  } else {
+    jwks = await fetchAndCacheJwks(metadata.jwks_uri, config, options, nowMs);
+  }
+
+  let identity: VerifiedOidcIdentity;
+  try {
+    identity = await verifyOidcIdToken(tokenJson.id_token, jwks, {
+      issuer: metadata.issuer,
+      clientId: config.oidc.clientId!,
+      nonce: txRow.nonce,
+      maxClockSkewSeconds: config.oidc.maxClockSkewSeconds ?? 60,
+      currentDate: new Date(nowMs),
+    });
+  } catch (err) {
+    const canRefresh =
+      usedCachedJwks &&
+      cached &&
+      err instanceof OidcError &&
+      err.code === 'OIDC_SIGNATURE_INVALID' &&
+      nowMs - cached.fetchedAt >= OIDC_JWKS_REFRESH_COOLDOWN_MS;
+    if (!canRefresh) {
+      throw err;
+    }
+    const refreshedJwks = await fetchAndCacheJwks(metadata.jwks_uri, config, options, nowMs);
+    identity = await verifyOidcIdToken(tokenJson.id_token, refreshedJwks, {
+      issuer: metadata.issuer,
+      clientId: config.oidc.clientId!,
+      nonce: txRow.nonce,
+      maxClockSkewSeconds: config.oidc.maxClockSkewSeconds ?? 60,
+      currentDate: new Date(nowMs),
+    });
+  }
 
   return {
     identity,

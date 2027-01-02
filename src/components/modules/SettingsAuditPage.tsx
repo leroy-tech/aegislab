@@ -9,7 +9,7 @@ import type {
   UiPreferences,
   WorkspaceRecord,
 } from '../../types/domain';
-import { ROLE_LABELS, USER_ROLES, type UserRole } from '../../utils/authPolicy';
+import { DEV_ALLOWED_ROLES, ROLE_LABELS, USER_ROLES, type UserRole } from '../../utils/authPolicy';
 import {
   formatShortTime,
   serializeAuditLogCsv,
@@ -491,7 +491,7 @@ export function SettingsAuditPage({
                 aria-label="Development session role"
                 className="h-8 px-2 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
               >
-                {USER_ROLES.map((r) => (
+                {DEV_ALLOWED_ROLES.map((r) => (
                   <option key={r} value={r}>
                     {ROLE_LABELS[r]}
                   </option>

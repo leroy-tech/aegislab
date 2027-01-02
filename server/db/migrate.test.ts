@@ -11,8 +11,8 @@ test('SQLite migration creates exactly 28 relational tables and is idempotent', 
   const conn = openSqliteDatabase(':memory:');
   try {
     const first = runMigrations(conn.db);
-    assert.equal(first.appliedVersions.length, 10);
-    assert.equal(first.totalApplied, 10);
+    assert.equal(first.appliedVersions.length, 11);
+    assert.equal(first.totalApplied, 11);
 
     const tables = listUserTables(conn.db);
     assert.equal(tables.length, 28, `Expected 28 tables, found ${tables.length}: ${tables.join(', ')}`);
@@ -20,7 +20,7 @@ test('SQLite migration creates exactly 28 relational tables and is idempotent', 
     // Re-running must be idempotent and verify existing checksums
     const second = runMigrations(conn.db);
     assert.equal(second.appliedVersions.length, 0);
-    assert.equal(second.checksumsVerified, 10);
+    assert.equal(second.checksumsVerified, 11);
 
     // Verify Migration 005 adds governance_evidence_links.workspace_id and removes DEFAULT 'local-session'
     const govCols = conn.db

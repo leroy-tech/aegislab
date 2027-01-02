@@ -133,14 +133,15 @@ describe('Stage 4B.1 — Schema, Config Posture & Fail-Closed Defaults', () => {
           .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
           .all() as Array<{ name: string }>
       ).map((r) => r.name);
-      assert.equal(triggers.length, 12);
+      assert.equal(triggers.length, 13);
       assert.ok(triggers.includes('trg_target_auth_workspace_scope_insert'));
       assert.ok(triggers.includes('trg_target_auth_workspace_scope_update'));
+      assert.ok(triggers.includes('trg_targets_workspace_immutable_update'));
 
       const migCount = (
         conn.db.prepare('SELECT COUNT(*) AS c FROM schema_migrations').get() as { c: number }
       ).c;
-      assert.equal(migCount, 10);
+      assert.equal(migCount, 11);
       assert.equal(conn.db.prepare('PRAGMA foreign_key_check').all().length, 0);
       assert.deepEqual(
         (conn.db.prepare('PRAGMA integrity_check').all() as Array<Record<string, unknown>>).map((r) => ({ ...r })),
@@ -927,12 +928,37 @@ describe('Stage 4B.1 — Target Authorisation Lifecycle & Pre-Execution Gate', (
         validUntil: new Date(Date.now() + 86_400_000).toISOString(),
       });
 
-      // dev_local cannot approve external target authorizations
+      // Self-approval is strictly blocked even before provider check
       assert.throws(
         () =>
           approveTargetAuthorization(conn.db, config, {
             authId: extAuth.id,
             actorUser: admin.user,
+            authProvider: 'dev_local',
+            workspaceId: 'ws-default',
+          }),
+        /different administrator/i,
+      );
+
+      // Distinct second admin with dev_local still cannot approve external target authorizations
+      const admin2User = upsertUser(conn.db, {
+        issuer: 'https://test-idp.example.test',
+        subject: 'stage4b1-admin-2',
+        email: 'admin2@test.example',
+        displayName: 'Stage 4B.1 Admin 2',
+        globalRole: 'platform_admin',
+        emailVerified: true,
+      });
+      ensureWorkspaceMembership(conn.db, {
+        userId: admin2User.id,
+        workspaceId: 'ws-default',
+        role: 'platform_admin',
+      });
+      assert.throws(
+        () =>
+          approveTargetAuthorization(conn.db, config, {
+            authId: extAuth.id,
+            actorUser: admin2User,
             authProvider: 'dev_local',
             workspaceId: 'ws-default',
           }),

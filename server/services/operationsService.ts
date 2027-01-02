@@ -31,6 +31,7 @@ import {
   normalizeRequiredIdentity,
   normalizeRequiredWorkspaceId,
 } from './jobManager';
+import { withWriteTransaction } from '../db/tx';
 import { listFindings, VERIFIED_FINDING_WORKSPACE_SQL } from './remediationService';
 
 // ---------- Helper Utilities ----------
@@ -931,67 +932,60 @@ export function recordCicdEventAtomic(
   const id = `EVT-${randomUUID().slice(0, 8).toUpperCase()}`;
   const now = new Date().toISOString();
 
-  db.exec('BEGIN IMMEDIATE');
   try {
-    const dup = db
-      .prepare('SELECT id FROM cicd_webhook_events WHERE workspace_id = ? AND idempotency_key = ?')
-      .get(policyWorkspaceId, input.idempotencyKey) as { id: string } | undefined;
-    if (dup) {
-      const outcome = resolveDuplicateCicdOutcome(db, {
-        idempotencyKey: input.idempotencyKey,
-        policyWorkspaceId,
-        actor: actorLabel,
-        duplicateAuditAction: input.duplicateAuditAction,
-        concurrent: false,
-      });
-      db.exec('COMMIT');
-      return outcome;
-    }
+    return withWriteTransaction(db, () => {
+      const dup = db
+        .prepare('SELECT id FROM cicd_webhook_events WHERE workspace_id = ? AND idempotency_key = ?')
+        .get(policyWorkspaceId, input.idempotencyKey) as { id: string } | undefined;
+      if (dup) {
+        return resolveDuplicateCicdOutcome(db, {
+          idempotencyKey: input.idempotencyKey,
+          policyWorkspaceId,
+          actor: actorLabel,
+          duplicateAuditAction: input.duplicateAuditAction,
+          concurrent: false,
+        });
+      }
 
-    db.prepare(
-      `INSERT INTO cicd_webhook_events (
-         id, workspace_id, policy_id, event_type, idempotency_key, payload_sha256, decision, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      policyWorkspaceId,
-      input.policy.id,
-      input.eventType,
-      input.idempotencyKey,
-      input.payloadSha256,
-      input.decision,
-      now,
-    );
-
-    appendServerAuditLog(db, {
-      workspaceId: policyWorkspaceId,
-      actor: actorLabel,
-      action: input.auditAction ?? 'cicd_local_event_recorded',
-      resourceType: 'cicd_webhook_event',
-      resourceId: id,
-      details: input.details,
-    });
-
-    db.exec('COMMIT');
-    return {
-      status: 'created',
-      event: {
+      db.prepare(
+        `INSERT INTO cicd_webhook_events (
+           id, workspace_id, policy_id, event_type, idempotency_key, payload_sha256, decision, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
         id,
-        policyId: input.policy.id,
-        policyName: input.policy.name,
-        eventType: input.eventType,
-        idempotencyKey: input.idempotencyKey,
-        payloadSha256: input.payloadSha256,
-        decision: input.decision,
-        createdAt: now,
-      },
-    };
+        policyWorkspaceId,
+        input.policy.id,
+        input.eventType,
+        input.idempotencyKey,
+        input.payloadSha256,
+        input.decision,
+        now,
+      );
+
+      appendServerAuditLog(db, {
+        workspaceId: policyWorkspaceId,
+        actor: actorLabel,
+        action: input.auditAction ?? 'cicd_local_event_recorded',
+        resourceType: 'cicd_webhook_event',
+        resourceId: id,
+        details: input.details,
+      });
+
+      return {
+        status: 'created',
+        event: {
+          id,
+          policyId: input.policy.id,
+          policyName: input.policy.name,
+          eventType: input.eventType,
+          idempotencyKey: input.idempotencyKey,
+          payloadSha256: input.payloadSha256,
+          decision: input.decision,
+          createdAt: now,
+        },
+      };
+    });
   } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // Ignore rollback error if transaction already closed.
-    }
     if (isSqliteUniqueConstraintError(error)) {
       return resolveDuplicateCicdOutcome(db, {
         idempotencyKey: input.idempotencyKey,

@@ -61,7 +61,7 @@ describe('Phase 4A Native AI Security Assessment Engine — Integration & Advers
     assert.equal(conn.db.prepare('PRAGMA foreign_key_check').all().length, 0);
     const recheck = runMigrations(conn.db);
     assert.equal(recheck.appliedVersions.length, 0);
-    assert.equal(recheck.checksumsVerified, 10);
+    assert.equal(recheck.checksumsVerified, 11);
 
     // Seed second workspace and verify trigger rejects cross-workspace native_test_results insert
     const now = new Date().toISOString();
@@ -531,7 +531,7 @@ describe('Phase 4A Native AI Security Assessment Engine — Integration & Advers
         moduleId: 'native-authz',
         testCaseIds: ['nat-pi-001'],
       },
-      { stepDelayMs: 0, actor: 'seed-a' },
+      { stepDelayMs: 0, actor: 'system:seed-a', executionOrigin: 'internal_system' },
     );
     const jobB = submitAssessmentJob(
       authConn.db,
@@ -545,7 +545,7 @@ describe('Phase 4A Native AI Security Assessment Engine — Integration & Advers
         moduleId: 'native-authz',
         testCaseIds: ['nat-pi-001'],
       },
-      { stepDelayMs: 0, actor: 'seed-b' },
+      { stepDelayMs: 0, actor: 'system:seed-b', executionOrigin: 'internal_system' },
     );
     await waitForJobCompletion(jobA.id);
     await waitForJobCompletion(jobB.id);

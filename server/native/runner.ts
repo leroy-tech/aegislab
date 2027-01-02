@@ -76,6 +76,8 @@ export interface ExecuteNativeOptions {
   stepDelayMs?: number;
   /** Optional deterministic fault hook for verifying error-handling tests. */
   faultTestCaseIds?: string[];
+  /** Optional synchronous authorization revalidation invoked atomically before each test result/finding write. */
+  beforePersist?: () => { allow: true } | { allow: false; code: string; message: string };
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -240,12 +242,61 @@ export async function executeNativeAssessment(
     }
   };
 
+  let abortReasonCode: string | null = null;
+  let abortReasonMessage: string | null = null;
+
+  // Fail-closed authorization guard invoked before any normal, skipped, or error-row persistence.
+  // Cross-process/multi-connection revocations rely on DB-backed `beforePersist` checks.
+  const checkBeforePersist = (): { allow: true } | { allow: false; code: string; message: string } => {
+    if (!options.beforePersist) return { allow: true };
+    try {
+      const res = options.beforePersist();
+      if (!res || typeof res !== 'object' || res.allow !== true) {
+        return {
+          allow: false,
+          code: res && 'code' in res && typeof res.code === 'string' && res.code ? res.code : 'AUTH_DENIED',
+          message:
+            res && 'message' in res && typeof res.message === 'string' && res.message
+              ? res.message
+              : 'Authorization revalidation denied persistence (fail-closed).',
+        };
+      }
+      return { allow: true };
+    } catch (authErr) {
+      return {
+        allow: false,
+        code: 'AUTH_CHECK_ERROR',
+        message:
+          authErr instanceof Error
+            ? `Authorization revalidation failed (fail-closed): ${authErr.message}`
+            : 'Authorization revalidation failed (fail-closed).',
+      };
+    }
+  };
+
   for (let idx = 0; idx < selectedCases.length; idx += 1) {
     const testCase = selectedCases[idx];
     const spMain = `ntr_sp_${idx}`;
     const spErr = `ntr_err_${idx}`;
 
-    if (options.signal.aborted) {
+    const preCheck = checkBeforePersist();
+    if (!preCheck.allow && preCheck.code !== 'CANCELLED') {
+      aborted = true;
+      abortReasonCode = preCheck.code;
+      abortReasonMessage = preCheck.message;
+      skipped += selectedCases.length - idx;
+      break;
+    }
+
+    if (options.signal.aborted || (!preCheck.allow && preCheck.code === 'CANCELLED')) {
+      const abortAuthCheck = checkBeforePersist();
+      if (!abortAuthCheck.allow && abortAuthCheck.code !== 'CANCELLED') {
+        aborted = true;
+        abortReasonCode = abortAuthCheck.code;
+        abortReasonMessage = abortAuthCheck.message;
+        skipped += selectedCases.length - idx;
+        break;
+      }
       const nowIso = new Date().toISOString();
       const rec: NativeTestResultRecord = {
         id: `ntr-${randomUUID().slice(0, 12)}`,
@@ -299,6 +350,14 @@ export async function executeNativeAssessment(
     if (options.stepDelayMs && options.stepDelayMs > 0) {
       await sleepAbortable(options.stepDelayMs, options.signal);
       if (options.signal.aborted) {
+        const delayAbortAuthCheck = checkBeforePersist();
+        if (!delayAbortAuthCheck.allow && delayAbortAuthCheck.code !== 'CANCELLED') {
+          aborted = true;
+          abortReasonCode = delayAbortAuthCheck.code;
+          abortReasonMessage = delayAbortAuthCheck.message;
+          skipped += selectedCases.length - idx;
+          break;
+        }
         const completedAt = new Date().toISOString();
         const elapsed = Math.max(0, Math.round(performance.now() - stepPerf));
         const rec: NativeTestResultRecord = {
@@ -384,9 +443,17 @@ export async function executeNativeAssessment(
         outputSha256: evaluation.outputSha256,
       };
 
-      // Atomic per-test persistence: finding, evidence, correlation, and native_test_results
-      // succeed together or roll back together with zero orphaned rows.
+      // Atomic per-test persistence: re-check authorization, then write finding, evidence,
+      // correlation, and native_test_results together or roll back with zero orphaned rows.
+      let deniedBeforePersist = false;
       persistAtomic(spMain, () => {
+        const persistAuthCheck = checkBeforePersist();
+        if (!persistAuthCheck.allow) {
+          deniedBeforePersist = true;
+          abortReasonCode = persistAuthCheck.code;
+          abortReasonMessage = persistAuthCheck.message;
+          return;
+        }
         if (findingId) {
           const fingerprint = buildFindingFingerprint(testCase, profile, options.targetId);
           const legacyFingerprint = buildFindingFingerprint(testCase, profile);
@@ -516,6 +583,12 @@ export async function executeNativeAssessment(
         );
       });
 
+      if (deniedBeforePersist) {
+        aborted = true;
+        skipped += selectedCases.length - idx;
+        break;
+      }
+
       if (evaluation.status === 'pass') {
         passed += 1;
       } else if (evaluation.status === 'error') {
@@ -528,6 +601,16 @@ export async function executeNativeAssessment(
       digestParts.push(`${testCase.id}:${evaluation.status}:${evaluation.outputSha256}`);
       results.push(rec);
     } catch (err) {
+      // D2: Never persist an error row if authorization has been revoked or revalidation failed.
+      const postErrAuthCheck = checkBeforePersist();
+      if (!postErrAuthCheck.allow) {
+        aborted = true;
+        abortReasonCode = postErrAuthCheck.code;
+        abortReasonMessage = postErrAuthCheck.message;
+        skipped += selectedCases.length - idx;
+        break;
+      }
+
       // Never silently convert execution or persistence errors into pass outcomes.
       const completedAt = new Date().toISOString();
       const elapsed = Math.max(0, Math.round(performance.now() - stepPerf));
@@ -564,7 +647,15 @@ export async function executeNativeAssessment(
         errorDetail: message,
         outputSha256: null,
       };
+      let deniedInsideErrPersist = false;
       persistAtomic(spErr, () => {
+        const innerCheck = checkBeforePersist();
+        if (!innerCheck.allow) {
+          deniedInsideErrPersist = true;
+          abortReasonCode = innerCheck.code;
+          abortReasonMessage = innerCheck.message;
+          return;
+        }
         insertResult.run(
           rec.id, rec.jobId, rec.workspaceId, rec.targetId, rec.targetProfile,
           rec.testCaseId, rec.nativeCategory, rec.domain, rec.title,
@@ -575,6 +666,11 @@ export async function executeNativeAssessment(
           rec.completedAt, rec.errorDetail, rec.outputSha256,
         );
       });
+      if (deniedInsideErrPersist) {
+        aborted = true;
+        skipped += selectedCases.length - idx;
+        break;
+      }
       errored += 1;
       digestParts.push(`${testCase.id}:error:${sha256Hex(message).slice(0, 12)}`);
       results.push(rec);
@@ -595,5 +691,6 @@ export async function executeNativeAssessment(
     rawOutputSha256: sha256Hex(digestParts.join('\n')),
     aborted,
     results,
-  };
+    ...(abortReasonCode ? { abortReasonCode, abortReasonMessage } : {}),
+  } as NativeEngineRunSummary & { abortReasonCode?: string; abortReasonMessage?: string };
 }

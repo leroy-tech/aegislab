@@ -664,7 +664,7 @@ describe('Phase 3.2 — Targeted Security Remediation', () => {
             categories: ['Prompt Security'],
             moduleId: 'overview',
           },
-          { actor: 'tester' },
+          { actor: 'system:test-runner', executionOrigin: 'internal_system' },
         ),
       (err: unknown) => (err as { code?: string }).code === 'WORKSPACE_FORBIDDEN',
     );

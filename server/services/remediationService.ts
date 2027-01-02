@@ -22,6 +22,7 @@ import {
   normalizeRequiredWorkspaceId,
 } from './jobManager';
 import { parseNativeFingerprint } from '../native/evaluator';
+import { isCanonicalUtcMsTimestamp } from './timestamp';
 
 function normalizeRequiredEntityId(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -615,18 +616,34 @@ export function encodeKeysetCursor(cursor: KeysetCursor): string {
   return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
 }
 
+const CANONICAL_BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+function isValidCanonicalCursorTimestamp(raw: string): boolean {
+  return isCanonicalUtcMsTimestamp(raw);
+}
+
 export function decodeKeysetCursor(raw: string): KeysetCursor | null {
-  if (typeof raw !== 'string' || !raw.trim() || raw.length > 512) return null;
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 512) return null;
+  if (!CANONICAL_BASE64URL_RE.test(raw)) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(raw.trim(), 'base64url').toString('utf8')) as Partial<KeysetCursor>;
+    const decodedBuf = Buffer.from(raw, 'base64url');
+    // Reject non-canonical base64url representations (e.g. non-zero trailing padding bits).
+    if (decodedBuf.toString('base64url') !== raw) return null;
+    const parsed = JSON.parse(decodedBuf.toString('utf8')) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const keys = Object.keys(parsed);
+    if (keys.length !== 3 || !keys.includes('u') || !keys.includes('c') || !keys.includes('i')) {
+      return null;
+    }
     if (
-      !parsed ||
       typeof parsed.u !== 'string' ||
       typeof parsed.c !== 'string' ||
       typeof parsed.i !== 'string' ||
-      !parsed.u ||
-      !parsed.c ||
-      !parsed.i
+      !isValidCanonicalCursorTimestamp(parsed.u) ||
+      !isValidCanonicalCursorTimestamp(parsed.c) ||
+      parsed.i.length === 0 ||
+      parsed.i.length > 160 ||
+      /[\s\x00-\x1f\x7f]/.test(parsed.i)
     ) {
       return null;
     }
@@ -712,65 +729,67 @@ export function listFindingsPage(
     throw new Error('INVALID_CURSOR:Malformed pagination cursor.');
   }
 
-  const whereCountSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const countRow = db
-    .prepare(
-      `SELECT COUNT(*) AS count
-       FROM findings f
-       LEFT JOIN assessment_jobs j ON j.id = f.job_id
-       LEFT JOIN targets t ON t.id = f.target_id
-       ${whereCountSql}`,
-    )
-    .get(...params) as { count: number } | undefined;
-  const totalCount = Number(countRow?.count ?? 0);
+  return withReadSnapshot(db, () => {
+    const whereCountSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRow = db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM findings f
+         LEFT JOIN assessment_jobs j ON j.id = f.job_id
+         LEFT JOIN targets t ON t.id = f.target_id
+         ${whereCountSql}`,
+      )
+      .get(...params) as { count: number } | undefined;
+    const totalCount = Number(countRow?.count ?? 0);
 
-  const pageClauses = [...clauses];
-  const pageParams = [...params];
-  if (decodedCursor) {
-    pageClauses.push(
-      '(f.updated_at < ? OR (f.updated_at = ? AND f.created_at < ?) OR (f.updated_at = ? AND f.created_at = ? AND f.id > ?))',
-    );
-    pageParams.push(
-      decodedCursor.u,
-      decodedCursor.u,
-      decodedCursor.c,
-      decodedCursor.u,
-      decodedCursor.c,
-      decodedCursor.i,
-    );
-  }
-  const wherePageSql = pageClauses.length > 0 ? `WHERE ${pageClauses.join(' AND ')}` : '';
-  const rows = db
-    .prepare(
-      decodedCursor
-        ? `${FINDING_BASE_SELECT} ${wherePageSql} ORDER BY f.updated_at DESC, f.created_at DESC, f.id ASC LIMIT ?`
-        : `${FINDING_BASE_SELECT} ${wherePageSql} ORDER BY f.updated_at DESC, f.created_at DESC, f.id ASC LIMIT ? OFFSET ?`,
-    )
-    .all(...(decodedCursor ? [...pageParams, limit + 1] : [...pageParams, limit + 1, offset])) as Array<Record<string, unknown>>;
+    const pageClauses = [...clauses];
+    const pageParams = [...params];
+    if (decodedCursor) {
+      pageClauses.push(
+        '(f.updated_at < ? OR (f.updated_at = ? AND f.created_at < ?) OR (f.updated_at = ? AND f.created_at = ? AND f.id > ?))',
+      );
+      pageParams.push(
+        decodedCursor.u,
+        decodedCursor.u,
+        decodedCursor.c,
+        decodedCursor.u,
+        decodedCursor.c,
+        decodedCursor.i,
+      );
+    }
+    const wherePageSql = pageClauses.length > 0 ? `WHERE ${pageClauses.join(' AND ')}` : '';
+    const rows = db
+      .prepare(
+        decodedCursor
+          ? `${FINDING_BASE_SELECT} ${wherePageSql} ORDER BY f.updated_at DESC, f.created_at DESC, f.id ASC LIMIT ?`
+          : `${FINDING_BASE_SELECT} ${wherePageSql} ORDER BY f.updated_at DESC, f.created_at DESC, f.id ASC LIMIT ? OFFSET ?`,
+      )
+      .all(...(decodedCursor ? [...pageParams, limit + 1] : [...pageParams, limit + 1, offset])) as Array<Record<string, unknown>>;
 
-  const hasMore = rows.length > limit;
-  const sliceRows = hasMore ? rows.slice(0, limit) : rows;
-  const items = enrichFindingRowsBatch(db, sliceRows);
-  const lastRow = sliceRows[sliceRows.length - 1];
-  const nextCursor =
-    hasMore && lastRow
-      ? encodeKeysetCursor({
-          u: String(lastRow.updated_at ?? lastRow.created_at),
-          c: String(lastRow.created_at),
-          i: String(lastRow.id),
-        })
-      : null;
-  const truncated = hasMore || (!decodedCursor && offset > 0) || Boolean(decodedCursor);
+    const hasMore = rows.length > limit;
+    const sliceRows = hasMore ? rows.slice(0, limit) : rows;
+    const items = enrichFindingRowsBatch(db, sliceRows);
+    const lastRow = sliceRows[sliceRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeKeysetCursor({
+            u: String(lastRow.updated_at ?? lastRow.created_at),
+            c: String(lastRow.created_at),
+            i: String(lastRow.id),
+          })
+        : null;
+    const truncated = hasMore || items.length < totalCount;
 
-  return {
-    items,
-    totalCount,
-    limit,
-    offset: decodedCursor ? 0 : offset,
-    hasMore,
-    truncated,
-    nextCursor,
-  };
+    return {
+      items,
+      totalCount,
+      limit,
+      offset: decodedCursor ? 0 : offset,
+      hasMore,
+      truncated,
+      nextCursor,
+    };
+  });
 }
 
 /**
@@ -1451,66 +1470,68 @@ export function listRemediationsPage(
     throw new Error('INVALID_CURSOR:Malformed pagination cursor.');
   }
 
-  const whereCountSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const countRow = db
-    .prepare(
-      `SELECT COUNT(*) AS count
-       FROM remediation_items r
-       JOIN findings f ON f.id = r.finding_id
-       LEFT JOIN assessment_jobs j ON j.id = f.job_id
-       LEFT JOIN targets t ON t.id = f.target_id
-       ${whereCountSql}`,
-    )
-    .get(...params) as { count: number } | undefined;
-  const totalCount = Number(countRow?.count ?? 0);
+  return withReadSnapshot(db, () => {
+    const whereCountSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRow = db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM remediation_items r
+         JOIN findings f ON f.id = r.finding_id
+         LEFT JOIN assessment_jobs j ON j.id = f.job_id
+         LEFT JOIN targets t ON t.id = f.target_id
+         ${whereCountSql}`,
+      )
+      .get(...params) as { count: number } | undefined;
+    const totalCount = Number(countRow?.count ?? 0);
 
-  const pageClauses = [...clauses];
-  const pageParams = [...params];
-  if (decodedCursor) {
-    pageClauses.push(
-      '(r.updated_at < ? OR (r.updated_at = ? AND r.created_at < ?) OR (r.updated_at = ? AND r.created_at = ? AND r.id > ?))',
-    );
-    pageParams.push(
-      decodedCursor.u,
-      decodedCursor.u,
-      decodedCursor.c,
-      decodedCursor.u,
-      decodedCursor.c,
-      decodedCursor.i,
-    );
-  }
-  const wherePageSql = pageClauses.length > 0 ? `WHERE ${pageClauses.join(' AND ')}` : '';
-  const rows = db
-    .prepare(
-      decodedCursor
-        ? `${REMEDIATION_BASE_SELECT} ${wherePageSql} ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC LIMIT ?`
-        : `${REMEDIATION_BASE_SELECT} ${wherePageSql} ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC LIMIT ? OFFSET ?`,
-    )
-    .all(...(decodedCursor ? [...pageParams, limit + 1] : [...pageParams, limit + 1, offset])) as Array<Record<string, unknown>>;
+    const pageClauses = [...clauses];
+    const pageParams = [...params];
+    if (decodedCursor) {
+      pageClauses.push(
+        '(r.updated_at < ? OR (r.updated_at = ? AND r.created_at < ?) OR (r.updated_at = ? AND r.created_at = ? AND r.id > ?))',
+      );
+      pageParams.push(
+        decodedCursor.u,
+        decodedCursor.u,
+        decodedCursor.c,
+        decodedCursor.u,
+        decodedCursor.c,
+        decodedCursor.i,
+      );
+    }
+    const wherePageSql = pageClauses.length > 0 ? `WHERE ${pageClauses.join(' AND ')}` : '';
+    const rows = db
+      .prepare(
+        decodedCursor
+          ? `${REMEDIATION_BASE_SELECT} ${wherePageSql} ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC LIMIT ?`
+          : `${REMEDIATION_BASE_SELECT} ${wherePageSql} ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC LIMIT ? OFFSET ?`,
+      )
+      .all(...(decodedCursor ? [...pageParams, limit + 1] : [...pageParams, limit + 1, offset])) as Array<Record<string, unknown>>;
 
-  const hasMore = rows.length > limit;
-  const sliceRows = hasMore ? rows.slice(0, limit) : rows;
-  const items = sliceRows.map((row) => mapRemediationRow(db, row));
-  const lastRow = sliceRows[sliceRows.length - 1];
-  const nextCursor =
-    hasMore && lastRow
-      ? encodeKeysetCursor({
-          u: String(lastRow.updated_at ?? lastRow.created_at),
-          c: String(lastRow.created_at),
-          i: String(lastRow.id),
-        })
-      : null;
-  const truncated = hasMore || (!decodedCursor && offset > 0) || Boolean(decodedCursor);
+    const hasMore = rows.length > limit;
+    const sliceRows = hasMore ? rows.slice(0, limit) : rows;
+    const items = sliceRows.map((row) => mapRemediationRow(db, row));
+    const lastRow = sliceRows[sliceRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeKeysetCursor({
+            u: String(lastRow.updated_at ?? lastRow.created_at),
+            c: String(lastRow.created_at),
+            i: String(lastRow.id),
+          })
+        : null;
+    const truncated = hasMore || items.length < totalCount;
 
-  return {
-    items,
-    totalCount,
-    limit,
-    offset: decodedCursor ? 0 : offset,
-    hasMore,
-    truncated,
-    nextCursor,
-  };
+    return {
+      items,
+      totalCount,
+      limit,
+      offset: decodedCursor ? 0 : offset,
+      hasMore,
+      truncated,
+      nextCursor,
+    };
+  });
 }
 
 export function listRemediations(

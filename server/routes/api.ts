@@ -3,6 +3,7 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { ENGINE_DESCRIPTORS } from '../../src/data/engines';
 import { listUserTables } from '../db/client';
+import { withWriteTransaction } from '../db/tx';
 import { getAuthPostureLabel, type ServerConfig } from '../config';
 import type { PythonGatewayClient } from '../services/gatewayClient';
 import {
@@ -222,11 +223,19 @@ export function createApiRouter(
 
   // ---------- Authentication & RBAC ----------
 
-  const authRateLimiter = createAuthRateLimiter({
-    maxRequests: config.authRateLimitMax ?? 30,
-    windowMs: config.authRateLimitWindowMs ?? 60_000,
-    keyPrefix: 'auth',
-  });
+  const makeAuthRateLimiter = (keyPrefix: string) =>
+    createAuthRateLimiter({
+      maxRequests: config.authRateLimitMax ?? 30,
+      windowMs: config.authRateLimitWindowMs ?? 60_000,
+      keyPrefix,
+      trustProxy: config.trustProxy,
+    });
+  const oidcLoginRateLimiter = makeAuthRateLimiter('auth-oidc-login');
+  const oidcCallbackRateLimiter = makeAuthRateLimiter('auth-oidc-callback');
+  const devSessionRateLimiter = makeAuthRateLimiter('auth-dev-session');
+  const switchWorkspaceRateLimiter = makeAuthRateLimiter('auth-switch-workspace');
+  const rotateSessionRateLimiter = makeAuthRateLimiter('auth-rotate-session');
+  const logoutRateLimiter = makeAuthRateLimiter('auth-logout');
 
   router.get('/auth/status', (req, res) => {
     res.json({
@@ -254,7 +263,7 @@ export function createApiRouter(
     });
   });
 
-  router.get('/auth/oidc/login', authRateLimiter, async (req, res) => {
+  router.get('/auth/oidc/login', oidcLoginRateLimiter, async (req, res) => {
     if (!config.oidc.configured) {
       res.status(503).json({
         error:
@@ -293,7 +302,7 @@ export function createApiRouter(
     }
   });
 
-  router.get('/auth/oidc/callback', authRateLimiter, async (req, res) => {
+  router.get('/auth/oidc/callback', oidcCallbackRateLimiter, async (req, res) => {
     res.setHeader('Set-Cookie', buildClearOidcBindingCookieHeader(req, config));
     const cookies = parseCookies(req.headers.cookie);
     const bindingToken = cookies.get(OIDC_BINDING_COOKIE_NAME) ?? null;
@@ -336,17 +345,20 @@ export function createApiRouter(
         return;
       }
 
-      // Rotate any existing session on login to prevent session fixation.
-      if (req.auth.session) {
-        revokeSession(db, req.auth.session.id, `${user.globalRole}:${user.id}`, 'reauthenticated');
-      }
-
-      const created = createSession(db, config, {
-        userId: user.id,
-        activeWorkspaceId,
-        authProvider: 'oidc',
-        ipAddress: req.ip ?? null,
-        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+      // Atomically rotate any existing session on login so a failed createSession never logs out the user.
+      const created = withWriteTransaction(db, () => {
+        const prevSession = req.auth.session;
+        if (prevSession) {
+          revokeSession(db, prevSession.id, `${user.globalRole}:${user.id}`, 'reauthenticated');
+        }
+        return createSession(db, config, {
+          userId: user.id,
+          activeWorkspaceId,
+          authProvider: 'oidc',
+          rotatedFromSessionId: prevSession?.id ?? null,
+          ipAddress: req.ip ?? null,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        });
       });
 
       res.setHeader('Set-Cookie', [
@@ -389,7 +401,7 @@ export function createApiRouter(
     }
   });
 
-  router.post('/auth/dev-session', authRateLimiter, (req, res) => {
+  router.post('/auth/dev-session', devSessionRateLimiter, (req, res) => {
     if (config.isProduction || !config.devAuthEnabled) {
       res.status(403).json({
         error:
@@ -404,15 +416,18 @@ export function createApiRouter(
       return;
     }
     try {
-      const created = createDevLocalSession(db, config, parsed.data);
-      if (req.auth.session) {
-        revokeSession(
-          db,
-          req.auth.session.id,
-          `${created.user.globalRole}:${created.user.id}`,
-          'reauthenticated',
-        );
-      }
+      const created = withWriteTransaction(db, () => {
+        const nextSession = createDevLocalSession(db, config, parsed.data);
+        if (req.auth.session) {
+          revokeSession(
+            db,
+            req.auth.session.id,
+            `${nextSession.user.globalRole}:${nextSession.user.id}`,
+            'reauthenticated',
+          );
+        }
+        return nextSession;
+      });
       res.setHeader('Set-Cookie', buildSessionCookieHeader(created.rawToken, req, config));
       res.status(201).json({
         ...getAuthStatusSnapshot(config, {
@@ -433,7 +448,7 @@ export function createApiRouter(
     }
   });
 
-  router.post('/auth/switch-workspace', requireAuth(db), (req, res) => {
+  router.post('/auth/switch-workspace', switchWorkspaceRateLimiter, requireAuth(db), (req, res) => {
     const parsed = SwitchWorkspaceSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: formatZodError(parsed.error), code: 'VALIDATION_ERROR' });
@@ -467,7 +482,7 @@ export function createApiRouter(
     }
   });
 
-  router.post('/auth/rotate-session', requireAuth(db), (req, res) => {
+  router.post('/auth/rotate-session', rotateSessionRateLimiter, requireAuth(db), (req, res) => {
     try {
       const rotated = rotateSession(db, config, {
         previousSession: req.auth.session!,
@@ -495,7 +510,7 @@ export function createApiRouter(
     }
   });
 
-  router.post('/auth/logout', authRateLimiter, (req, res) => {
+  router.post('/auth/logout', logoutRateLimiter, (req, res) => {
     if (req.auth.session) {
       revokeSession(db, req.auth.session.id, getActorLabel(req));
     }
@@ -868,7 +883,7 @@ export function createApiRouter(
 
   router.post(
     '/target-authorizations/:authId/revoke',
-    requirePermission(db, config, 'targets:manage'),
+    requirePermission(db, config, 'targets:manage', { alwaysRequireAuth: true }),
     (req, res) => {
       const parsed = RevokeTargetAuthorizationSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -1128,64 +1143,67 @@ export function createApiRouter(
           ? 'blocked'
           : 'recorded_pending_identity';
 
-    db.prepare(
-      `INSERT INTO targets (
-         id, workspace_id, name, target_kind, endpoint_reference, model_family,
-         description, authorization_state, authorization_notes, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      workspaceId,
-      name,
-      targetKind,
-      endpointReference,
-      modelFamily,
-      description,
-      authState,
-      authorizationNotes,
-      now,
-      now,
-    );
-
-    if (targetKind !== 'local_demo') {
-      const authStatus = targetKind === 'blocked' ? 'blocked' : 'pending';
+    const actorLabel = getActorLabel(req);
+    const actorUserId = getActorUserId(req);
+    const targetRow = withWriteTransaction(db, () => {
       db.prepare(
-        `INSERT INTO target_authorizations (
-           id, target_id, workspace_id, recorded_by, authorizing_user_id, target_classification,
-           authorization_status, scope_summary, authorization_basis, evidence_reference,
-           permitted_engines_json, permitted_categories_json, identity_verified,
-           valid_from, valid_until, approved_at, revoked_at, revoked_by, revocation_reason,
-           audit_provenance_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', '["native"]', '[]', 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+        `INSERT INTO targets (
+           id, workspace_id, name, target_kind, endpoint_reference, model_family,
+           description, authorization_state, authorization_notes, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
-        `auth-${randomUUID().slice(0, 8)}`,
         id,
         workspaceId,
-        getActorLabel(req),
-        getActorUserId(req),
+        name,
         targetKind,
-        authStatus,
-        authorizationNotes ||
-          (targetKind === 'blocked'
-            ? 'Target explicitly classified as blocked.'
-            : 'Recorded authorization metadata — approval and identity verification required.'),
-        now,
-        JSON.stringify({ createdBy: getActorLabel(req), createdByUserId: getActorUserId(req), stage: '4b.1' }),
+        endpointReference,
+        modelFamily,
+        description,
+        authState,
+        authorizationNotes,
         now,
         now,
       );
-    }
 
-    appendServerAuditLog(db, {
-      workspaceId,
-      actor: getActorLabel(req),
-      action: 'target_registered',
-      resourceType: 'target',
-      resourceId: id,
-      details: `Registered ${targetKind} target "${name}" (authorizationState=${authState}).`,
+      if (targetKind !== 'local_demo') {
+        const authStatus = targetKind === 'blocked' ? 'blocked' : 'pending';
+        db.prepare(
+          `INSERT INTO target_authorizations (
+             id, target_id, workspace_id, recorded_by, authorizing_user_id, target_classification,
+             authorization_status, scope_summary, authorization_basis, evidence_reference,
+             permitted_engines_json, permitted_categories_json, identity_verified,
+             valid_from, valid_until, approved_at, revoked_at, revoked_by, revocation_reason,
+             audit_provenance_json, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, '', '', '["native"]', '[]', 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+        ).run(
+          `auth-${randomUUID().slice(0, 8)}`,
+          id,
+          workspaceId,
+          actorLabel,
+          targetKind,
+          authStatus,
+          authorizationNotes ||
+            (targetKind === 'blocked'
+              ? 'Target explicitly classified as blocked.'
+              : 'Recorded authorization metadata — approval and identity verification required.'),
+          now,
+          JSON.stringify({ createdBy: actorLabel, createdByUserId: actorUserId, stage: '4b.1.1' }),
+          now,
+          now,
+        );
+      }
+
+      appendServerAuditLog(db, {
+        workspaceId,
+        actor: actorLabel,
+        action: 'target_registered',
+        resourceType: 'target',
+        resourceId: id,
+        details: `Registered ${targetKind} target "${name}" (authorizationState=${authState}).`,
+      });
+
+      return db.prepare('SELECT * FROM targets WHERE id = ?').get(id) as Record<string, unknown>;
     });
-
-    const targetRow = db.prepare('SELECT * FROM targets WHERE id = ?').get(id) as Record<string, unknown>;
     res.status(201).json({ target: mapTargetRow(targetRow) });
   });
 
@@ -1598,7 +1616,7 @@ export function createApiRouter(
           nativeCategories: parsed.data.nativeCategories,
           testCaseIds: retestTestCaseIds,
         },
-        { actor: getActorLabel(req) },
+        { actor: getActorLabel(req), actorUserId: getActorUserId(req) },
       );
       res.status(202).json({
         job,
@@ -2140,7 +2158,7 @@ export function createApiRouter(
           moduleId: `remediation-retest:${existing.id}`,
           testCaseIds: nativeTestCaseId ? [nativeTestCaseId] : undefined,
         },
-        { actor },
+        { actor, actorUserId: getActorUserId(req) },
       );
       recordRemediationRetestAudit(
         db,
@@ -2328,8 +2346,7 @@ export function createApiRouter(
       },
     ];
 
-    db.exec('BEGIN');
-    try {
+    withWriteTransaction(db, () => {
       db.prepare(
         `INSERT INTO sentinel_cases (
            id, workspace_id, title, severity, status, assignee, source_engine,
@@ -2373,11 +2390,7 @@ export function createApiRouter(
           details: `findingId=${parsed.data.linkedFindingId} linked at case creation.`,
         });
       }
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
+    });
 
     res.status(201).json({ case: getSentinelCaseById(db, id) });
   });
@@ -2460,8 +2473,7 @@ export function createApiRouter(
       });
     }
 
-    db.exec('BEGIN');
-    try {
+    withWriteTransaction(db, () => {
       db.prepare(
         `UPDATE sentinel_cases
          SET title = ?, severity = ?, status = ?, assignee = ?, summary = ?,
@@ -2506,11 +2518,7 @@ export function createApiRouter(
           details: `findingId=${parsed.data.linkedFindingId} set as primary linked finding.`,
         });
       }
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
+    });
 
     res.json({ case: getSentinelCaseById(db, existing.id) });
   });
@@ -2583,8 +2591,7 @@ export function createApiRouter(
       },
     ];
 
-    db.exec('BEGIN');
-    try {
+    withWriteTransaction(db, () => {
       db.prepare(
         `UPDATE sentinel_cases
          SET linked_finding_id = COALESCE(linked_finding_id, ?), timeline_json = ?, updated_at = ?
@@ -2605,11 +2612,7 @@ export function createApiRouter(
         resourceId: existing.id,
         details: `findingId=${finding.id} linked manually (${finding.severity}).`,
       });
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
+    });
 
     res.status(201).json({ case: getSentinelCaseById(db, existing.id) });
   });

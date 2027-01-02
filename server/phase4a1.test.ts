@@ -62,17 +62,18 @@ describe('Phase 4A.1 — Native Engine Integrity, Retest Semantics & Provenance 
     const tables = listUserTables(conn.db);
     assert.equal(tables.length, 28);
     const recheck = runMigrations(conn.db);
-    assert.equal(recheck.checksumsVerified, 10);
-    assert.equal(recheck.totalApplied, 10);
+    assert.equal(recheck.checksumsVerified, 11);
+    assert.equal(recheck.totalApplied, 11);
 
     const triggers = (
       conn.db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
         .all() as Array<{ name: string }>
     ).map((r) => r.name);
-    assert.equal(triggers.length, 12);
+    assert.equal(triggers.length, 13);
     assert.ok(triggers.includes('trg_native_test_results_job_scope_insert'));
     assert.ok(triggers.includes('trg_native_test_results_job_scope_update'));
+    assert.ok(triggers.includes('trg_targets_workspace_immutable_update'));
 
     // Seed second workspace, target, and jobs for update ownership probes
     const now = new Date().toISOString();
@@ -503,7 +504,7 @@ describe('Phase 4A.1 — Native Engine Integrity, Retest Semantics & Provenance 
         moduleId: 'native-4a1-iso',
         testCaseIds: ['nat-pi-001', 'nat-pi-002'],
       },
-      { stepDelayMs: 0, actor: 'seed-a' },
+      { stepDelayMs: 0, actor: 'system:seed-a', executionOrigin: 'internal_system' },
     );
     await waitForJobCompletion(jobA.id);
 

@@ -15,8 +15,10 @@ import {
   type AuthSessionRecord,
   CSRF_HEADER_NAME,
   getSessionByRawToken,
+  hashCsrfToken,
   safeTimingEqual,
   SESSION_COOKIE_NAME,
+  touchSessionActivity,
 } from '../services/authService';
 import { OIDC_BINDING_COOKIE_NAME } from '../services/oidcService';
 import { appendServerAuditLog } from '../services/jobManager';
@@ -298,33 +300,77 @@ export function buildClearOidcBindingCookieHeader(req: Request, config: ServerCo
 
 /**
  * Bounded in-memory fixed-window rate limiter for authentication endpoints.
+ * When capacity is reached, evicts expired entries first, then non-blocked
+ * lowest-count entries, preserving active rate-limited clients.
  */
 export function createAuthRateLimiter(options: {
   maxRequests: number;
   windowMs: number;
   keyPrefix?: string;
+  trustProxy?: ServerConfig['trustProxy'];
+  maxKeys?: number;
 }): RequestHandler {
   const buckets = new Map<string, { count: number; resetAt: number }>();
-  const MAX_KEYS = 10000;
+  const MAX_KEYS = Math.max(1, options.maxKeys ?? 10000);
 
   return (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
-    if (buckets.size > MAX_KEYS) {
-      for (const [k, v] of buckets) {
-        if (v.resetAt <= now) buckets.delete(k);
-      }
-      if (buckets.size > MAX_KEYS) {
-        buckets.clear();
-      }
-    }
-    const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+    const trustProxySetting =
+      options.trustProxy !== undefined ? options.trustProxy : req.app?.get?.('trust proxy');
+    const trustProxyEnabled = Boolean(trustProxySetting);
+    const clientIp =
+      (trustProxyEnabled ? req.ip : req.socket?.remoteAddress) ||
+      req.socket?.remoteAddress ||
+      'unknown';
     const key = `${options.keyPrefix ?? req.path}:${clientIp}`;
     const existing = buckets.get(key);
+
     if (!existing || existing.resetAt <= now) {
+      if (existing) {
+        buckets.delete(key);
+      }
+      if (buckets.size >= MAX_KEYS) {
+        for (const [k, v] of buckets) {
+          if (v.resetAt <= now) buckets.delete(k);
+        }
+        // Prefer evicting unblocked low-count entries so flood traffic cannot clear active blocks.
+        if (buckets.size >= MAX_KEYS) {
+          let candidateKey: string | undefined;
+          let candidateCount = Number.POSITIVE_INFINITY;
+          let candidateResetAt = Number.POSITIVE_INFINITY;
+          for (const [k, v] of buckets) {
+            const isBlocked = v.count >= options.maxRequests;
+            if (!isBlocked) {
+              if (
+                candidateKey === undefined ||
+                v.count < candidateCount ||
+                (v.count === candidateCount && v.resetAt < candidateResetAt)
+              ) {
+                candidateKey = k;
+                candidateCount = v.count;
+                candidateResetAt = v.resetAt;
+              }
+            }
+          }
+          if (candidateKey === undefined) {
+            // Every tracked client is blocked; evict the one whose window expires soonest.
+            for (const [k, v] of buckets) {
+              if (candidateKey === undefined || v.resetAt < candidateResetAt) {
+                candidateKey = k;
+                candidateResetAt = v.resetAt;
+              }
+            }
+          }
+          if (candidateKey !== undefined) {
+            buckets.delete(candidateKey);
+          }
+        }
+      }
       buckets.set(key, { count: 1, resetAt: now + options.windowMs });
       next();
       return;
     }
+
     if (existing.count >= options.maxRequests) {
       const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
       res.setHeader('Retry-After', String(retryAfterSec));
@@ -355,11 +401,19 @@ function isOriginAllowed(origin: string, req: Request, config: ServerConfig): bo
   } catch {
     return false;
   }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
   if (config.allowedOrigins.includes(origin) || config.allowedOrigins.includes(parsed.origin)) {
     return true;
   }
   const host = getTrustedRequestHost(req, config);
-  if (host && parsed.host.toLowerCase() === host.toLowerCase()) {
+  const expectedProtocol = `${getTrustedRequestProtocol(req, config)}:`;
+  if (
+    host &&
+    parsed.protocol === expectedProtocol &&
+    parsed.host.toLowerCase() === host.toLowerCase()
+  ) {
     return true;
   }
   return false;
@@ -478,11 +532,18 @@ export function attachAuthContext(db: DatabaseSync, config: ServerConfig): Reque
       return;
     }
 
+    const isCookieMutation =
+      presented.source === 'cookie' && MUTATING_METHODS.has(req.method.toUpperCase());
+    const idleTimeoutMinutes = config.sessionIdleTimeoutMinutes ?? 30;
+
+    // F3: For cookie mutations, validate session read-only first so rejected Origin/CSRF requests
+    // never refresh last_seen_at or idle_expires_at.
     const lookup = getSessionByRawToken(
       db,
       presented.token,
       undefined,
-      config.sessionIdleTimeoutMinutes ?? 30,
+      idleTimeoutMinutes,
+      { touch: !isCookieMutation },
     );
     if (lookup.status !== 'ok') {
       // Never silently downgrade a presented invalid/expired/revoked session.
@@ -517,11 +578,8 @@ export function attachAuthContext(db: DatabaseSync, config: ServerConfig): Reque
       return;
     }
 
-    // Cookie-authenticated state changes MUST pass Origin/fallback and CSRF validation.
-    if (
-      presented.source === 'cookie' &&
-      MUTATING_METHODS.has(req.method.toUpperCase())
-    ) {
+    // Cookie-authenticated state changes MUST pass Origin/fallback and CSRF validation before touching activity.
+    if (isCookieMutation) {
       const originCheck = validateCookieMutationOrigin(req, config);
       if (!originCheck.ok) {
         appendServerAuditLog(db, {
@@ -541,7 +599,9 @@ export function attachAuthContext(db: DatabaseSync, config: ServerConfig): Reque
       const csrfHeader = typeof req.headers[CSRF_HEADER_NAME] === 'string'
         ? req.headers[CSRF_HEADER_NAME]
         : '';
-      if (!csrfHeader || !safeTimingEqual(csrfHeader, lookup.session.csrfToken)) {
+      const expectedCsrfHash =
+        lookup.session.csrfTokenHash ?? hashCsrfToken(lookup.session.csrfToken);
+      if (!csrfHeader || !safeTimingEqual(hashCsrfToken(csrfHeader), expectedCsrfHash)) {
         appendServerAuditLog(db, {
           workspaceId: lookup.session.activeWorkspaceId,
           actor: `${lookup.user.globalRole}:${lookup.user.id}`,
@@ -556,6 +616,28 @@ export function attachAuthContext(db: DatabaseSync, config: ServerConfig): Reque
         });
         return;
       }
+
+      const touchRes = touchSessionActivity(db, lookup.session.id, idleTimeoutMinutes);
+      if (!touchRes.ok) {
+        appendServerAuditLog(db, {
+          workspaceId: lookup.session.activeWorkspaceId,
+          actor: 'system:auth-middleware',
+          action: 'auth_session_rejected',
+          resourceType: 'auth_session',
+          resourceId: touchRes.status,
+          details: `Rejected cookie mutation after activity touch failed (${touchRes.status}) on ${req.method} ${req.path}.`,
+        });
+        const isExpired = touchRes.status === 'expired' || touchRes.status === 'idle_expired';
+        res.status(401).json({
+          error: isExpired
+            ? 'Your session has expired. Please sign in again.'
+            : 'Your session is no longer active. Please sign in again.',
+          code: isExpired ? 'SESSION_EXPIRED' : 'INVALID_SESSION',
+        });
+        return;
+      }
+      lookup.session.lastSeenAt = touchRes.lastSeenAt;
+      lookup.session.idleExpiresAt = touchRes.idleExpiresAt;
     }
 
     req.auth = {

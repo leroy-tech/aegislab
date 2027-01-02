@@ -675,7 +675,7 @@ describe('Phase 3.3 Targeted Security Hardening', () => {
   it('LOW-4: enforces direct service-layer actor/author, empty-string workspace, and disabled-policy webhook checks', async () => {
     const gw = new PythonGatewayClient(config);
 
-    // Job submission: blank actor rejected, omitted actor rejected when authEnforced
+    // Job submission: unverified blank/omitted actor rejected with USER_REQUIRED when authEnforced
     assert.throws(
       () =>
         submitAssessmentJob(
@@ -691,7 +691,7 @@ describe('Phase 3.3 Targeted Security Hardening', () => {
           },
           { actor: '   ' },
         ),
-      (err: unknown) => err instanceof JobExecutionError && err.code === 'ACTOR_REQUIRED',
+      (err: unknown) => err instanceof JobExecutionError && err.code === 'USER_REQUIRED',
     );
     assert.throws(
       () =>
@@ -702,10 +702,10 @@ describe('Phase 3.3 Targeted Security Hardening', () => {
           categories: ['Prompt Security'],
           moduleId: 'overview',
         }),
-      (err: unknown) => err instanceof JobExecutionError && err.code === 'ACTOR_REQUIRED',
+      (err: unknown) => err instanceof JobExecutionError && err.code === 'USER_REQUIRED',
     );
 
-    // Job submission: empty suiteId rejected explicitly
+    // Job submission: empty suiteId rejected explicitly (for internal_system caller)
     assert.throws(
       () =>
         submitAssessmentJob(
@@ -720,7 +720,7 @@ describe('Phase 3.3 Targeted Security Hardening', () => {
             categories: ['Prompt Security'],
             moduleId: 'overview',
           },
-          { actor: 'security_analyst:a' },
+          { actor: 'system:test-runner', executionOrigin: 'internal_system' },
         ),
       (err: unknown) => err instanceof JobExecutionError && err.code === 'SUITE_INVALID',
     );

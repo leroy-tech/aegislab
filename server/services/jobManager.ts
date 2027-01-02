@@ -4,15 +4,22 @@ import type { ServerConfig } from '../config';
 import type {
   AssessmentComparisonMode,
   AssessmentJobRecord,
+  AuthUser,
   EngineId,
   EngineRunOutcome,
   JobEngineRunRecord,
   OperatingMode,
+  TargetKind,
 } from '../../src/types/domain';
+import { canAccessWorkspace, hasWorkspacePermission, type UserRole } from '../../src/utils/authPolicy';
+import { withWriteTransaction } from '../db/tx';
 import type { PythonGatewayClient } from './gatewayClient';
 import { executeNativeAssessment } from '../native/runner';
 import { getNativeTestCases, NATIVE_ENGINE_VERSION, type NativeCategoryId } from '../native/testCatalog';
-import { evaluateTargetExecutionAuthorization } from './targetAuthService';
+import {
+  evaluateTargetExecutionAuthorization,
+  registerTargetAuthRevocationListener,
+} from './targetAuthService';
 
 export function appendServerAuditLog(
   db: DatabaseSync,
@@ -93,18 +100,120 @@ export interface SubmitJobOptions {
   nativeFaultTestCaseIds?: string[];
   /** Optional caller-supplied job ID for idempotency checks (returns 409 if reused). */
   jobId?: string;
-  /** Explicit actor label derived from authenticated request context. */
+  /** Explicit actor label derived from authenticated request context or internal system marker. */
   actor?: string;
   /** Verified internal user ID persisted for background job provenance. */
   actorUserId?: string | null;
+  /** Explicit execution origin separating authenticated user requests from trusted internal system runs. */
+  executionOrigin?: 'user' | 'internal_system';
 }
 
 interface ActiveJobEntry {
   controller: AbortController;
   promise: Promise<void>;
+  targetId: string;
+  workspaceId: string;
+  authorizationRecordId: string | null;
 }
 
+/**
+ * In-memory registry of active abort controllers and target bindings for the current Node.js process.
+ * Single-process limitation: in-process revocation listeners (`REVOCATION_LISTENERS`) only interrupt
+ * jobs registered inside this process. Cross-process/multi-connection revocations are enforced by
+ * DB-backed `beforePersist` authorization revalidation and terminal-state SQL guards.
+ */
 const ACTIVE_JOBS = new Map<string, ActiveJobEntry>();
+
+function abortJobDueToAuthorization(
+  db: DatabaseSync,
+  jobId: string,
+  workspaceId: string,
+  code: string,
+  message: string,
+  actorLabel = 'system:job-auth-guard',
+): void {
+  withWriteTransaction(db, () => {
+    const now = new Date().toISOString();
+    const res = db
+      .prepare(
+        `UPDATE assessment_jobs
+         SET state = 'cancelled', error_code = ?, cancellation_mode = 'cooperative',
+             summary = ?, updated_at = ?, completed_at = ?
+         WHERE id = ? AND state IN ('queued', 'running')`,
+      )
+      .run(code, message, now, now, jobId);
+    if (Number(res.changes ?? 0) > 0) {
+      db.prepare(
+        `UPDATE job_engine_runs
+         SET outcome = 'skipped', error_summary = ?, completed_at = ?
+         WHERE job_id = ? AND outcome IN ('queued', 'running', 'not_run')`,
+      ).run(message, now, jobId);
+      appendServerAuditLog(db, {
+        workspaceId,
+        actor: actorLabel,
+        action: 'job_aborted_target_authorization',
+        resourceType: 'assessment_job',
+        resourceId: jobId,
+        details: `Aborted job due to target authorization denial (${code}): ${message}`,
+      });
+    }
+  });
+}
+
+// Automatically signal and cancel any active queued/running jobs when their target authorization is revoked.
+registerTargetAuthRevocationListener((event) => {
+  for (const [activeJobId, entry] of ACTIVE_JOBS.entries()) {
+    if (entry.targetId !== event.targetId || entry.workspaceId !== event.workspaceId) {
+      continue;
+    }
+    if (entry.authorizationRecordId && entry.authorizationRecordId !== event.authId) {
+      continue;
+    }
+    entry.controller.abort();
+    try {
+      abortJobDueToAuthorization(
+        event.db,
+        activeJobId,
+        entry.workspaceId,
+        'TARGET_AUTH_REVOKED',
+        `Aborted because target authorization ${event.authId} was revoked: ${event.reason}`,
+        event.actorLabel,
+      );
+    } catch {
+      // The active runner will also observe signal.aborted and revalidation denial.
+    }
+  }
+});
+
+function loadValidatedUserForJob(db: DatabaseSync, userId: string): AuthUser | null {
+  const row = db
+    .prepare('SELECT id, subject, issuer, email, display_name, global_role, disabled, created_at, updated_at FROM auth_users WHERE id = ?')
+    .get(userId) as Record<string, unknown> | undefined;
+  if (!row || Boolean(row.disabled)) return null;
+  const memberships = db
+    .prepare('SELECT workspace_id, role FROM workspace_memberships WHERE user_id = ?')
+    .all(userId) as Array<{ workspace_id: string; role: string }>;
+  const workspaceIds: string[] = [];
+  const workspaceRoles: Record<string, UserRole> = {};
+  for (const m of memberships) {
+    const wsId = String(m.workspace_id);
+    workspaceIds.push(wsId);
+    workspaceRoles[wsId] = String(m.role) as UserRole;
+  }
+  return {
+    id: String(row.id),
+    subject: String(row.subject),
+    issuer: String(row.issuer),
+    email: String(row.email),
+    displayName: String(row.display_name),
+    globalRole: String(row.global_role) as UserRole,
+    disabled: Boolean(row.disabled),
+    workspaceIds,
+    workspaceRoles,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
 
 function delayWithSignal(ms: number, signal: AbortSignal): Promise<void> {
   if (ms <= 0 || signal.aborted) {
@@ -130,11 +239,67 @@ function getJobRowState(db: DatabaseSync, jobId: string): string | null {
   return row ? row.state : null;
 }
 
+function revalidateTargetFresh(
+  db: DatabaseSync,
+  config: ServerConfig,
+  params: {
+    targetId: string;
+    workspaceId: string;
+    authorizationRecordId: string | null;
+    uniqueEngines: EngineId[];
+    categories: string[];
+  },
+):
+  | {
+      ok: true;
+      target: {
+        id: string;
+        workspace_id: string;
+        name: string;
+        endpoint_reference: string;
+        target_kind: TargetKind;
+      };
+    }
+  | { ok: false; code: string; message: string } {
+  const decision = evaluateTargetExecutionAuthorization(db, config, {
+    targetId: params.targetId,
+    workspaceId: params.workspaceId,
+    authorizationRecordId: params.authorizationRecordId,
+    selectedEngines: params.uniqueEngines,
+    requestedCategories: params.categories,
+  });
+  if (!decision.allowed) {
+    return { ok: false, code: decision.code, message: decision.message };
+  }
+  const freshTarget = db
+    .prepare('SELECT id, workspace_id, name, endpoint_reference, target_kind FROM targets WHERE id = ?')
+    .get(params.targetId) as
+    | {
+        id: string;
+        workspace_id: string;
+        name: string;
+        endpoint_reference: string;
+        target_kind: TargetKind;
+      }
+    | undefined;
+  if (!freshTarget || freshTarget.workspace_id !== params.workspaceId) {
+    return {
+      ok: false,
+      code: 'TARGET_CHANGED',
+      message: 'Target record was removed or reassigned prior to execution.',
+    };
+  }
+  return { ok: true, target: freshTarget };
+}
+
 async function runJobAsync(
   db: DatabaseSync,
+  config: ServerConfig,
   gateway: PythonGatewayClient,
   jobId: string,
-  target: { id: string; workspace_id: string; name: string; endpoint_reference: string; target_kind: string },
+  targetId: string,
+  workspaceId: string,
+  authorizationRecordId: string | null,
   input: CreateJobInput,
   uniqueEngines: EngineId[],
   signal: AbortSignal,
@@ -147,10 +312,59 @@ async function runJobAsync(
     }
 
     const startPerf = performance.now();
-    const runningAt = new Date().toISOString();
-    db.prepare(
-      'UPDATE assessment_jobs SET state = ?, started_at = ?, updated_at = ? WHERE id = ? AND state = ?',
-    ).run('running', runningAt, runningAt, jobId, 'queued');
+    let initialTarget: {
+      id: string;
+      workspace_id: string;
+      name: string;
+      endpoint_reference: string;
+      target_kind: TargetKind;
+    } | null = null;
+    let deniedAtStart: { code: string; message: string } | null = null;
+    let transitionedToRunning = false;
+
+    // Atomically revalidate target authorisation and transition queued -> running.
+    withWriteTransaction(db, () => {
+      if (signal.aborted || getJobRowState(db, jobId) !== 'queued') {
+        return;
+      }
+      const recheck = revalidateTargetFresh(db, config, {
+        targetId,
+        workspaceId,
+        authorizationRecordId,
+        uniqueEngines,
+        categories: input.categories,
+      });
+      if (!recheck.ok) {
+        deniedAtStart = { code: recheck.code, message: recheck.message };
+        return;
+      }
+      const runningAt = new Date().toISOString();
+      const transition = db
+        .prepare(
+          'UPDATE assessment_jobs SET state = ?, started_at = ?, updated_at = ? WHERE id = ? AND state = ?',
+        )
+        .run('running', runningAt, runningAt, jobId, 'queued');
+      if (Number(transition.changes ?? 0) === 1) {
+        transitionedToRunning = true;
+        initialTarget = recheck.target;
+      }
+    });
+
+    if (deniedAtStart) {
+      const denied = deniedAtStart as { code: string; message: string };
+      abortJobDueToAuthorization(db, jobId, workspaceId, denied.code, denied.message);
+      return;
+    }
+    if (!transitionedToRunning || !initialTarget) {
+      return;
+    }
+    let currentTarget: {
+      id: string;
+      workspace_id: string;
+      name: string;
+      endpoint_reference: string;
+      target_kind: TargetKind;
+    } = initialTarget;
 
     const gatewayHealth = await gateway.checkHealth();
 
@@ -171,6 +385,20 @@ async function runJobAsync(
         ).run('Job cancelled prior to executing this engine.', new Date().toISOString(), jobId, engineId);
         continue;
       }
+
+      // Revalidate authoritative DB state immediately before each engine execution step.
+      const preStepCheck = revalidateTargetFresh(db, config, {
+        targetId,
+        workspaceId,
+        authorizationRecordId,
+        uniqueEngines: [engineId],
+        categories: input.categories,
+      });
+      if (!preStepCheck.ok) {
+        abortJobDueToAuthorization(db, jobId, workspaceId, preStepCheck.code, preStepCheck.message);
+        return;
+      }
+      currentTarget = preStepCheck.target;
 
       const stepStartPerf = performance.now();
       const startTs = new Date().toISOString();
@@ -202,6 +430,20 @@ async function runJobAsync(
         continue;
       }
 
+      // Revalidate again after any cooperative delay right before executing the engine.
+      const postDelayCheck = revalidateTargetFresh(db, config, {
+        targetId,
+        workspaceId,
+        authorizationRecordId,
+        uniqueEngines: [engineId],
+        categories: input.categories,
+      });
+      if (!postDelayCheck.ok) {
+        abortJobDueToAuthorization(db, jobId, workspaceId, postDelayCheck.code, postDelayCheck.message);
+        return;
+      }
+      currentTarget = postDelayCheck.target;
+
       const engineRow = db
         .prepare('SELECT id, categories_json, availability FROM engine_registry WHERE id = ?')
         .get(engineId) as
@@ -225,22 +467,58 @@ async function runJobAsync(
           outcome = 'not_covered';
           notCoveredCount += 1;
           errorSummary = `${engineId} does not declare coverage for the requested category selection.`;
-        } else if (engineId === 'native' && target.target_kind === 'local_demo') {
-          const nativeRun = await executeNativeAssessment(db, {
+        } else if (engineId === 'native' && currentTarget.target_kind === 'local_demo') {
+          const nativeRun = (await executeNativeAssessment(db, {
             jobId,
-            workspaceId: target.workspace_id,
-            targetId: target.id,
-            endpointReference: target.endpoint_reference,
+            workspaceId: currentTarget.workspace_id,
+            targetId: currentTarget.id,
+            endpointReference: currentTarget.endpoint_reference,
             domainCategories: input.nativeCategories?.length ? [] : covered,
             nativeCategories: input.nativeCategories,
             testCaseIds: input.testCaseIds,
             signal,
             stepDelayMs: options?.nativeStepDelayMs,
             faultTestCaseIds: options?.nativeFaultTestCaseIds,
-          });
+            beforePersist: () => {
+              const check = revalidateTargetFresh(db, config, {
+                targetId,
+                workspaceId,
+                authorizationRecordId,
+                uniqueEngines: ['native'],
+                categories: input.categories,
+              });
+              if (!check.ok) {
+                return { allow: false, code: check.code, message: check.message };
+              }
+              if (check.target.target_kind !== 'local_demo') {
+                return {
+                  allow: false,
+                  code: 'TARGET_CLASSIFICATION_MISMATCH',
+                  message: 'Target is no longer classified as local_demo.',
+                };
+              }
+              if (signal.aborted || getJobRowState(db, jobId) === 'cancelled') {
+                return { allow: false, code: 'CANCELLED', message: 'Job cancelled during native execution.' };
+              }
+              return { allow: true };
+            },
+          })) as Awaited<ReturnType<typeof executeNativeAssessment>> & {
+            abortReasonCode?: string;
+            abortReasonMessage?: string;
+          };
           runFindingsCount = nativeRun.findingsCreated;
           if (nativeRun.categoriesCovered.length > 0) {
             effectiveCovered = nativeRun.categoriesCovered;
+          }
+          if (nativeRun.abortReasonCode && nativeRun.abortReasonCode !== 'CANCELLED') {
+            abortJobDueToAuthorization(
+              db,
+              jobId,
+              workspaceId,
+              nativeRun.abortReasonCode,
+              nativeRun.abortReasonMessage ?? 'Target authorization revoked during execution.',
+            );
+            return;
           }
           if (nativeRun.aborted || signal.aborted || getJobRowState(db, jobId) === 'cancelled') {
             outcome = 'skipped';
@@ -269,17 +547,20 @@ async function runJobAsync(
             `Native offline synthetic run (${nativeRun.profile}, ${nativeRun.engineVersion}): ` +
             `${nativeRun.passed} pass, ${nativeRun.failed} fail, ${nativeRun.errored} error, ` +
             `${nativeRun.skipped} skipped (${nativeRun.findingsCreated} finding(s) recorded).`;
-          db.prepare(
+          const metaRes = db.prepare(
             `UPDATE assessment_jobs
              SET engine_version = ?, execution_mode = 'synthetic_fixture',
                  config_sha256 = ?, raw_output_sha256 = ?
-             WHERE id = ?`,
+             WHERE id = ? AND state NOT IN ('completed', 'failed', 'cancelled', 'timed_out')`,
           ).run(
             NATIVE_ENGINE_VERSION,
             nativeRun.configSha256,
             nativeRun.rawOutputSha256,
             jobId,
           );
+          if (Number(metaRes.changes ?? 0) === 0) {
+            return;
+          }
         } else if (engineId === 'native') {
           outcome = 'unavailable';
           unavailableCount += 1;
@@ -305,7 +586,7 @@ async function runJobAsync(
       db.prepare(
         `UPDATE job_engine_runs
          SET outcome = ?, categories_covered_json = ?, findings_count = ?, error_summary = ?, duration_ms = ?, completed_at = ?
-         WHERE job_id = ? AND engine_id = ?`,
+         WHERE job_id = ? AND engine_id = ? AND outcome IN ('queued', 'running', 'not_run')`,
       ).run(
         outcome,
         JSON.stringify(effectiveCovered),
@@ -337,7 +618,7 @@ async function runJobAsync(
     const completedAt = new Date().toISOString();
     const totalDurationMs = Math.max(0, Math.round(performance.now() - startPerf));
 
-    db.prepare(
+    const finalRes = db.prepare(
       `UPDATE assessment_jobs
        SET state = ?, summary = ?, updated_at = ?, completed_at = ?, duration_ms = ?,
            error_code = ?
@@ -352,14 +633,16 @@ async function runJobAsync(
       jobId,
     );
 
-    appendServerAuditLog(db, {
-      workspaceId: target.workspace_id,
-      actor: 'system:job-runner',
-      action: 'assessment_job_completed_local',
-      resourceType: 'assessment_job',
-      resourceId: jobId,
-      details: `${input.mode} mode job on ${target.name} (${uniqueEngines.join(', ')}): ${summary}`,
-    });
+    if (Number(finalRes.changes ?? 0) > 0) {
+      appendServerAuditLog(db, {
+        workspaceId: currentTarget.workspace_id,
+        actor: 'system:job-runner',
+        action: 'assessment_job_completed_local',
+        resourceType: 'assessment_job',
+        resourceId: jobId,
+        details: `${input.mode} mode job on ${currentTarget.name} (${uniqueEngines.join(', ')}): ${summary}`,
+      });
+    }
   } catch (error) {
     const failedAt = new Date().toISOString();
     const message = error instanceof Error ? error.message : 'Unexpected async job error.';
@@ -396,7 +679,7 @@ export function submitAssessmentJob(
         workspace_id: string;
         name: string;
         endpoint_reference: string;
-        target_kind: 'local_demo' | 'authorised_external';
+        target_kind: TargetKind;
         authorization_state: string;
       }
     | undefined;
@@ -415,22 +698,64 @@ export function submitAssessmentJob(
   }
 
   let actorLabel: string;
-  if (options?.actor !== undefined) {
-    const normalizedActor = normalizeRequiredIdentity(options.actor);
-    if (!normalizedActor) {
-      throw new JobExecutionError(400, 'ACTOR_REQUIRED', 'Explicit non-empty actor is required.');
+  let verifiedActorUserId: string | null = null;
+  if (options?.executionOrigin === 'internal_system') {
+    const rawSystemActor =
+      options.actor !== undefined ? normalizeRequiredIdentity(options.actor) : 'system:internal-runner';
+    if (!rawSystemActor || !rawSystemActor.startsWith('system:')) {
+      throw new JobExecutionError(
+        400,
+        'ACTOR_REQUIRED',
+        'Internal system job submissions must use a system:* actor label.',
+      );
     }
-    actorLabel = normalizedActor;
+    actorLabel = rawSystemActor;
+    verifiedActorUserId = null;
+  } else if (options?.actorUserId) {
+    const verifiedUser = loadValidatedUserForJob(db, options.actorUserId);
+    if (!verifiedUser) {
+      throw new JobExecutionError(
+        403,
+        'USER_INVALID',
+        'Submitting user account is missing or disabled.',
+      );
+    }
+    if (!canAccessWorkspace(verifiedUser, targetWorkspaceId)) {
+      throw new JobExecutionError(
+        403,
+        'WORKSPACE_FORBIDDEN',
+        'Submitting user does not hold membership in the target workspace.',
+      );
+    }
+    if (!hasWorkspacePermission(verifiedUser, targetWorkspaceId, 'assessments:create')) {
+      throw new JobExecutionError(
+        403,
+        'FORBIDDEN',
+        'Submitting user lacks assessments:create permission in the target workspace.',
+      );
+    }
+    // Always derive canonical actor label from the verified DB user row (never trust caller string).
+    actorLabel = `${verifiedUser.globalRole}:${verifiedUser.id}`;
+    verifiedActorUserId = verifiedUser.id;
   } else if (!config.authConfigured && !config.authEnforced) {
-    actorLabel = 'unauthenticated-local-preview';
+    if (options?.actor !== undefined) {
+      const normalizedActor = normalizeRequiredIdentity(options.actor);
+      if (!normalizedActor) {
+        throw new JobExecutionError(400, 'ACTOR_REQUIRED', 'Explicit non-empty actor is required.');
+      }
+      actorLabel = normalizedActor;
+    } else {
+      actorLabel = 'unauthenticated-local-preview';
+    }
   } else {
     throw new JobExecutionError(
-      400,
-      'ACTOR_REQUIRED',
-      'Explicit non-empty actor is required when authentication is configured or enforced.',
+      403,
+      'USER_REQUIRED',
+      'Verified actorUserId (or explicit internal_system origin) is required when authentication is configured or enforced.',
     );
   }
 
+  const isDemoExecution = target.target_kind === 'local_demo';
   const uniqueEngines = Array.from(new Set(input.selectedEngines));
 
   // SECURITY BOUNDARY: Independently verify target classification, authorization state,
@@ -583,11 +908,9 @@ export function submitAssessmentJob(
         `Baseline job "${baseRow.id}" must be completed before running a comparison (currently "${baseRow.state}").`,
       );
     }
-    // Reject contradictory or incompatible execution provenance against this candidate job
-    // (queued native jobs here are always local_demo synthetic executions: is_demo_execution = 1).
+    // Derive candidate demo flag strictly from the actual target classification.
     const baseIsDemo = Boolean(baseRow.is_demo_execution);
-    // Queued jobs in this offline stage always persist is_demo_execution = 1.
-    const candidateIsDemo = true;
+    const candidateIsDemo = isDemoExecution;
     if (baseRow.execution_mode === 'engine_live' && baseIsDemo) {
       throw new JobExecutionError(
         400,
@@ -693,7 +1016,7 @@ export function submitAssessmentJob(
        summary, created_at, updated_at, started_at, completed_at, duration_ms,
        engine_version, execution_mode, error_code, cancellation_mode,
        raw_output_sha256, config_sha256
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 'cooperative', NULL, NULL)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 'cooperative', NULL, NULL)`,
   ).run(
     jobId,
     targetWorkspaceId,
@@ -703,11 +1026,12 @@ export function submitAssessmentJob(
     resolvedComparisonMode,
     input.mode,
     actorLabel,
-    options?.actorUserId ?? null,
+    verifiedActorUserId,
     authzDecision.authorizationRecordId,
     JSON.stringify(uniqueEngines),
     JSON.stringify(sanitizedInput.categories),
     input.moduleId,
+    isDemoExecution ? 1 : 0,
     'Queued for asynchronous local orchestration.',
     now,
     now,
@@ -743,9 +1067,12 @@ export function submitAssessmentJob(
     setImmediate(() => {
       runJobAsync(
         db,
+        config,
         gateway,
         jobId,
-        target,
+        target.id,
+        targetWorkspaceId,
+        authzDecision.authorizationRecordId,
         sanitizedInput,
         uniqueEngines,
         controller.signal,
@@ -758,7 +1085,13 @@ export function submitAssessmentJob(
     });
   });
 
-  ACTIVE_JOBS.set(jobId, { controller, promise });
+  ACTIVE_JOBS.set(jobId, {
+    controller,
+    promise,
+    targetId: target.id,
+    workspaceId: targetWorkspaceId,
+    authorizationRecordId: authzDecision.authorizationRecordId,
+  });
   return getJobById(db, jobId)!;
 }
 

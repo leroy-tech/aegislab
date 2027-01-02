@@ -113,6 +113,7 @@ describe('Phase 3.1 — Workspace Isolation, Scoped RBAC, Webhooks, CSRF/Proxy, 
   let adminUserId: string;
   let adminToken: string;
   let wsAToken: string;
+  let wsAUserId: string;
   let researcherAToken: string;
   let wsACookie: string;
   let wsACsrf: string;
@@ -334,6 +335,7 @@ describe('Phase 3.1 — Workspace Isolation, Scoped RBAC, Webhooks, CSRF/Proxy, 
       activeWorkspaceId: 'ws-alpha',
     });
     wsAToken = sessionA.rawToken;
+    wsAUserId = analystA.id;
     wsACookie = `aegislab_session=${encodeURIComponent(sessionA.rawToken)}`;
     wsACsrf = sessionA.csrfToken;
 
@@ -582,7 +584,7 @@ describe('Phase 3.1 — Workspace Isolation, Scoped RBAC, Webhooks, CSRF/Proxy, 
         categories: ['Prompt Security'],
         moduleId: 'overview',
       },
-      { actor: 'security_analyst:test-actor', stepDelayMs: 0 },
+      { actorUserId: wsAUserId, stepDelayMs: 0 },
     );
     await waitForJobCompletion(queued.id);
 

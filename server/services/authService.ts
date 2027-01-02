@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AuthMode, AuthStatusResponse, AuthUser } from '../../src/types/domain';
 import {
@@ -9,7 +9,9 @@ import {
   type UserRole,
 } from '../../src/utils/authPolicy';
 import { getAuthPostureLabel, type ServerConfig } from '../config';
+import { withWriteTransaction } from '../db/tx';
 import { appendServerAuditLog } from './jobManager';
+import { normalizeIsoToUtc, parseStrictIsoTimestampMs } from './timestamp';
 
 export const SESSION_COOKIE_NAME = 'aegislab_session';
 export const CSRF_HEADER_NAME = 'x-csrf-token';
@@ -19,6 +21,7 @@ export interface AuthSessionRecord {
   userId: string;
   activeWorkspaceId: string;
   csrfToken: string;
+  csrfTokenHash?: string;
   authProvider: 'oidc' | 'dev_local';
   expiresAt: string;
   idleExpiresAt: string | null;
@@ -47,6 +50,18 @@ export class AuthServiceError extends Error {
 
 export function hashSessionToken(rawToken: string): string {
   return createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+/**
+ * Derives the per-session CSRF token from the opaque session token via HMAC-SHA256.
+ * Never persisted in plaintext in SQLite; only its SHA-256 digest is stored at rest.
+ */
+export function deriveCsrfToken(rawSessionToken: string): string {
+  return createHmac('sha256', rawSessionToken).update('aegislab-csrf-v1', 'utf8').digest('hex');
+}
+
+export function hashCsrfToken(csrfToken: string): string {
+  return createHash('sha256').update(csrfToken, 'utf8').digest('hex');
 }
 
 export function safeTimingEqual(a: string, b: string): boolean {
@@ -244,61 +259,64 @@ export function resolveOidcUser(
   const normalizedEmail = identity.email.trim().toLowerCase();
   const now = new Date().toISOString();
 
-  const existing = db
-    .prepare('SELECT * FROM auth_users WHERE issuer = ? AND subject = ?')
-    .get(normalizedIssuer, normalizedSubject) as Record<string, unknown> | undefined;
+  // F1: Execute lookup, email-collision guard, and insert atomically to eliminate TOCTOU races.
+  return withWriteTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT * FROM auth_users WHERE issuer = ? AND subject = ?')
+      .get(normalizedIssuer, normalizedSubject) as Record<string, unknown> | undefined;
 
-  if (existing) {
-    if (Boolean(existing.disabled)) {
-      throw new AuthServiceError(403, 'USER_DISABLED', 'User account is disabled.');
+    if (existing) {
+      if (Boolean(existing.disabled)) {
+        throw new AuthServiceError(403, 'USER_DISABLED', 'User account is disabled.');
+      }
+      db.prepare(
+        `UPDATE auth_users
+         SET email = ?, email_verified = 1, display_name = ?, last_login_at = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(normalizedEmail, identity.displayName, now, now, String(existing.id));
+      return getUserById(db, String(existing.id))!;
     }
-    db.prepare(
-      `UPDATE auth_users
-       SET email = ?, email_verified = 1, display_name = ?, last_login_at = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(normalizedEmail, identity.displayName, now, now, String(existing.id));
-    return getUserById(db, String(existing.id))!;
-  }
 
-  const emailCollision = db
-    .prepare('SELECT id, issuer FROM auth_users WHERE LOWER(email) = ? LIMIT 1')
-    .get(normalizedEmail) as { id: string; issuer: string } | undefined;
-  if (emailCollision) {
+    const emailCollision = db
+      .prepare('SELECT id, issuer FROM auth_users WHERE LOWER(email) = ? LIMIT 1')
+      .get(normalizedEmail) as { id: string; issuer: string } | undefined;
+    if (emailCollision) {
+      appendServerAuditLog(db, {
+        workspaceId: null,
+        actor: 'system:oidc-flow',
+        action: 'oidc_account_collision_blocked',
+        resourceType: 'auth_user',
+        resourceId: emailCollision.id,
+        details: 'Blocked unsafe automatic account linking for a different issuer/subject sharing an existing email.',
+      });
+      throw new AuthServiceError(
+        409,
+        'OIDC_ACCOUNT_COLLISION',
+        'An account with this email already exists under a different identity provider subject. Automatic linking is disabled; contact a platform administrator.',
+      );
+    }
+
+    const created = upsertUser(db, {
+      issuer: normalizedIssuer,
+      subject: normalizedSubject,
+      email: normalizedEmail,
+      displayName: identity.displayName,
+      globalRole: 'readonly_auditor',
+      emailVerified: true,
+      lastLoginAt: now,
+    });
+
     appendServerAuditLog(db, {
       workspaceId: null,
-      actor: 'system:oidc-flow',
-      action: 'oidc_account_collision_blocked',
+      actor: `oidc:${created.id}`,
+      action: 'oidc_user_provisioned',
       resourceType: 'auth_user',
-      resourceId: emailCollision.id,
-      details: 'Blocked unsafe automatic account linking for a different issuer/subject sharing an existing email.',
+      resourceId: created.id,
+      details: 'Provisioned new least-privilege readonly_auditor account from verified OIDC identity (awaiting explicit workspace membership).',
     });
-    throw new AuthServiceError(
-      409,
-      'OIDC_ACCOUNT_COLLISION',
-      'An account with this email already exists under a different identity provider subject. Automatic linking is disabled; contact a platform administrator.',
-    );
-  }
 
-  const created = upsertUser(db, {
-    issuer: normalizedIssuer,
-    subject: normalizedSubject,
-    email: normalizedEmail,
-    displayName: identity.displayName,
-    globalRole: 'readonly_auditor',
-    emailVerified: true,
-    lastLoginAt: now,
+    return created;
   });
-
-  appendServerAuditLog(db, {
-    workspaceId: null,
-    actor: `oidc:${created.id}`,
-    action: 'oidc_user_provisioned',
-    resourceType: 'auth_user',
-    resourceId: created.id,
-    details: 'Provisioned new least-privilege readonly_auditor account from verified OIDC identity (awaiting explicit workspace membership).',
-  });
-
-  return created;
 }
 
 export function createSession(
@@ -310,6 +328,8 @@ export function createSession(
     authProvider: 'oidc' | 'dev_local';
     ttlMinutesOverride?: number;
     idleTimeoutMinutesOverride?: number;
+    expiresAtOverride?: string;
+    idleExpiresAtOverride?: string;
     rotatedFromSessionId?: string | null;
     ipAddress?: string | null;
     userAgent?: string | null;
@@ -338,17 +358,33 @@ export function createSession(
 
   const rawToken = randomBytes(32).toString('hex');
   const tokenHash = hashSessionToken(rawToken);
-  const csrfToken = randomBytes(32).toString('hex');
+  const csrfToken = deriveCsrfToken(rawToken);
+  const csrfTokenHash = hashCsrfToken(csrfToken);
   const id = `ses-${randomUUID().slice(0, 12)}`;
-  const nowDate = input.nowIso ? new Date(input.nowIso) : new Date();
+  const nowMs = input.nowIso !== undefined ? parseStrictIsoTimestampMs(input.nowIso) : Date.now();
+  if (nowMs === null) {
+    throw new AuthServiceError(400, 'INVALID_DATE', 'nowIso must be a valid ISO-8601 timestamp with timezone.');
+  }
   const ttlMinutes = input.ttlMinutesOverride ?? config.sessionTtlMinutes;
   const idleMinutes = Math.min(
     ttlMinutes,
     input.idleTimeoutMinutesOverride ?? config.sessionIdleTimeoutMinutes ?? 30,
   );
-  const expiresAt = new Date(nowDate.getTime() + ttlMinutes * 60 * 1000).toISOString();
-  const idleExpiresAt = new Date(nowDate.getTime() + idleMinutes * 60 * 1000).toISOString();
-  const createdAt = nowDate.toISOString();
+  const expiresAt =
+    input.expiresAtOverride !== undefined
+      ? normalizeIsoToUtc(input.expiresAtOverride)
+      : new Date(nowMs + ttlMinutes * 60 * 1000).toISOString();
+  if (!expiresAt) {
+    throw new AuthServiceError(400, 'INVALID_DATE', 'expiresAtOverride must be a valid ISO-8601 timestamp with timezone.');
+  }
+  const idleExpiresAt =
+    input.idleExpiresAtOverride !== undefined
+      ? normalizeIsoToUtc(input.idleExpiresAtOverride)
+      : new Date(nowMs + idleMinutes * 60 * 1000).toISOString();
+  if (!idleExpiresAt) {
+    throw new AuthServiceError(400, 'INVALID_DATE', 'idleExpiresAtOverride must be a valid ISO-8601 timestamp with timezone.');
+  }
+  const createdAt = new Date(nowMs).toISOString();
   const ipHash = hashClientMetadata(input.ipAddress);
   const userAgentHash = hashClientMetadata(input.userAgent);
   const rotatedFromSessionId = input.rotatedFromSessionId ?? null;
@@ -364,7 +400,7 @@ export function createSession(
     user.id,
     input.activeWorkspaceId,
     tokenHash,
-    csrfToken,
+    csrfTokenHash,
     input.authProvider,
     expiresAt,
     idleExpiresAt,
@@ -392,6 +428,7 @@ export function createSession(
       userId: user.id,
       activeWorkspaceId: input.activeWorkspaceId,
       csrfToken,
+      csrfTokenHash,
       authProvider: input.authProvider,
       expiresAt,
       idleExpiresAt,
@@ -416,6 +453,7 @@ export function getSessionByRawToken(
   rawToken: string,
   nowIso?: string,
   idleTimeoutMinutes = 30,
+  options?: { touch?: boolean },
 ): SessionLookupResult {
   if (!rawToken || rawToken.length < 16) {
     return { status: 'invalid' };
@@ -430,14 +468,22 @@ export function getSessionByRawToken(
   if (row.revoked_at) {
     return { status: 'revoked' };
   }
-  const now = nowIso ?? new Date().toISOString();
+  const nowMs = nowIso !== undefined ? parseStrictIsoTimestampMs(nowIso) : Date.now();
+  if (nowMs === null) {
+    return { status: 'invalid' };
+  }
+  const now = new Date(nowMs).toISOString();
   const expiresAt = String(row.expires_at);
-  if (expiresAt <= now) {
+  const absMs = parseStrictIsoTimestampMs(expiresAt);
+  if (absMs === null || absMs <= nowMs) {
     return { status: 'expired' };
   }
   const storedIdleExpiresAt = row.idle_expires_at ? String(row.idle_expires_at) : null;
-  if (storedIdleExpiresAt && storedIdleExpiresAt <= now) {
-    return { status: 'idle_expired' };
+  if (storedIdleExpiresAt !== null) {
+    const idleMs = parseStrictIsoTimestampMs(storedIdleExpiresAt);
+    if (idleMs === null || idleMs <= nowMs) {
+      return { status: 'idle_expired' };
+    }
   }
 
   const user = getUserById(db, String(row.user_id));
@@ -450,16 +496,23 @@ export function getSessionByRawToken(
     return { status: 'membership_revoked' };
   }
 
-  const nowMs = new Date(now).getTime();
-  const absMs = new Date(expiresAt).getTime();
-  const nextIdleMs = Math.min(absMs, nowMs + Math.max(1, idleTimeoutMinutes) * 60 * 1000);
-  const nextIdleExpiresAt = new Date(nextIdleMs).toISOString();
+  const shouldTouch = options?.touch !== false;
+  let nextIdleExpiresAt: string | null = storedIdleExpiresAt;
+  let lastSeenAt = String(row.last_seen_at);
 
-  db.prepare('UPDATE auth_sessions SET last_seen_at = ?, idle_expires_at = ? WHERE id = ?').run(
-    now,
-    nextIdleExpiresAt,
-    String(row.id),
-  );
+  if (shouldTouch) {
+    const nextIdleMs = Math.min(absMs, nowMs + Math.max(1, idleTimeoutMinutes) * 60 * 1000);
+    nextIdleExpiresAt = new Date(nextIdleMs).toISOString();
+    const updateRes = db
+      .prepare(
+        'UPDATE auth_sessions SET last_seen_at = ?, idle_expires_at = ? WHERE id = ? AND revoked_at IS NULL',
+      )
+      .run(now, nextIdleExpiresAt, String(row.id));
+    if (Number(updateRes.changes ?? 0) !== 1) {
+      return { status: 'revoked' };
+    }
+    lastSeenAt = now;
+  }
 
   return {
     status: 'ok',
@@ -467,7 +520,8 @@ export function getSessionByRawToken(
       id: String(row.id),
       userId: String(row.user_id),
       activeWorkspaceId,
-      csrfToken: String(row.csrf_token),
+      csrfToken: deriveCsrfToken(rawToken),
+      csrfTokenHash: String(row.csrf_token),
       authProvider: String(row.auth_provider) as 'oidc' | 'dev_local',
       expiresAt,
       idleExpiresAt: nextIdleExpiresAt,
@@ -475,10 +529,52 @@ export function getSessionByRawToken(
       revokedAt: null,
       revocationReason: null,
       createdAt: String(row.created_at),
-      lastSeenAt: now,
+      lastSeenAt,
     },
     user,
   };
+}
+
+export function touchSessionActivity(
+  db: DatabaseSync,
+  sessionId: string,
+  idleTimeoutMinutes = 30,
+  nowIso?: string,
+):
+  | { ok: true; lastSeenAt: string; idleExpiresAt: string }
+  | { ok: false; status: 'invalid' | 'revoked' | 'expired' | 'idle_expired' } {
+  const row = db
+    .prepare('SELECT id, expires_at, idle_expires_at, revoked_at FROM auth_sessions WHERE id = ?')
+    .get(sessionId) as
+    | { id: string; expires_at: string; idle_expires_at: string | null; revoked_at: string | null }
+    | undefined;
+  if (!row) return { ok: false, status: 'invalid' };
+  if (row.revoked_at) return { ok: false, status: 'revoked' };
+
+  const nowMs = nowIso !== undefined ? parseStrictIsoTimestampMs(nowIso) : Date.now();
+  if (nowMs === null) return { ok: false, status: 'invalid' };
+
+  const absMs = parseStrictIsoTimestampMs(row.expires_at);
+  if (absMs === null || absMs <= nowMs) return { ok: false, status: 'expired' };
+
+  if (row.idle_expires_at) {
+    const idleMs = parseStrictIsoTimestampMs(row.idle_expires_at);
+    if (idleMs === null || idleMs <= nowMs) return { ok: false, status: 'idle_expired' };
+  }
+
+  const lastSeenAt = new Date(nowMs).toISOString();
+  const nextIdleMs = Math.min(absMs, nowMs + Math.max(1, idleTimeoutMinutes) * 60 * 1000);
+  const idleExpiresAt = new Date(nextIdleMs).toISOString();
+
+  const updateRes = db
+    .prepare(
+      'UPDATE auth_sessions SET last_seen_at = ?, idle_expires_at = ? WHERE id = ? AND revoked_at IS NULL',
+    )
+    .run(lastSeenAt, idleExpiresAt, sessionId);
+  if (Number(updateRes.changes ?? 0) !== 1) {
+    return { ok: false, status: 'revoked' };
+  }
+  return { ok: true, lastSeenAt, idleExpiresAt };
 }
 
 export function revokeSession(
@@ -491,13 +587,13 @@ export function revokeSession(
     .prepare('SELECT id, active_workspace_id, revoked_at FROM auth_sessions WHERE id = ?')
     .get(sessionId) as { id: string; active_workspace_id: string; revoked_at: string | null } | undefined;
   if (!existing) return false;
-  if (!existing.revoked_at) {
-    const now = new Date().toISOString();
-    db.prepare('UPDATE auth_sessions SET revoked_at = ?, revocation_reason = ? WHERE id = ?').run(
-      now,
-      reason,
-      sessionId,
-    );
+  const now = new Date().toISOString();
+  const updateRes = db
+    .prepare(
+      'UPDATE auth_sessions SET revoked_at = ?, revocation_reason = ? WHERE id = ? AND revoked_at IS NULL',
+    )
+    .run(now, reason, sessionId);
+  if (Number(updateRes.changes ?? 0) === 1) {
     appendServerAuditLog(db, {
       workspaceId: existing.active_workspace_id,
       actor: actorLabel,
@@ -545,20 +641,77 @@ export function rotateSession(
     ipAddress?: string | null;
     userAgent?: string | null;
     actorLabel?: string;
+    nowIso?: string;
   },
 ): { session: AuthSessionRecord; rawToken: string; csrfToken: string; user: AuthUser } {
   const targetWorkspaceId = (input.nextWorkspaceId ?? input.previousSession.activeWorkspaceId).trim();
   const actor = input.actorLabel ?? `user:${input.previousSession.userId}`;
-  const created = createSession(db, config, {
-    userId: input.previousSession.userId,
-    activeWorkspaceId: targetWorkspaceId,
-    authProvider: input.previousSession.authProvider,
-    rotatedFromSessionId: input.previousSession.id,
-    ipAddress: input.ipAddress,
-    userAgent: input.userAgent,
+
+  return withWriteTransaction(db, () => {
+    const nowMs = input.nowIso !== undefined ? parseStrictIsoTimestampMs(input.nowIso) : Date.now();
+    if (nowMs === null) {
+      throw new AuthServiceError(400, 'INVALID_DATE', 'nowIso must be a valid ISO-8601 timestamp with timezone.');
+    }
+    const nowIso = new Date(nowMs).toISOString();
+
+    const prevRow = db
+      .prepare('SELECT * FROM auth_sessions WHERE id = ?')
+      .get(input.previousSession.id) as Record<string, unknown> | undefined;
+    if (!prevRow || String(prevRow.user_id) !== input.previousSession.userId) {
+      throw new AuthServiceError(401, 'INVALID_SESSION', 'Session is no longer valid.');
+    }
+    if (prevRow.revoked_at) {
+      throw new AuthServiceError(401, 'SESSION_ALREADY_ROTATED', 'Session has already been rotated or revoked.');
+    }
+    const prevExpiresAt = String(prevRow.expires_at);
+    const prevAbsMs = parseStrictIsoTimestampMs(prevExpiresAt);
+    if (prevAbsMs === null || prevAbsMs <= nowMs) {
+      throw new AuthServiceError(401, 'SESSION_EXPIRED', 'Session has expired.');
+    }
+    const prevIdleExpiresAt = prevRow.idle_expires_at ? String(prevRow.idle_expires_at) : null;
+    const prevIdleMs = prevIdleExpiresAt !== null ? parseStrictIsoTimestampMs(prevIdleExpiresAt) : null;
+    if (prevIdleExpiresAt !== null && (prevIdleMs === null || prevIdleMs <= nowMs)) {
+      throw new AuthServiceError(401, 'SESSION_EXPIRED', 'Session timed out due to inactivity.');
+    }
+
+    const revokeRes = db
+      .prepare(
+        `UPDATE auth_sessions
+         SET revoked_at = ?, revocation_reason = 'rotated'
+         WHERE id = ? AND revoked_at IS NULL`,
+      )
+      .run(nowIso, input.previousSession.id);
+    if (Number(revokeRes.changes ?? 0) !== 1) {
+      throw new AuthServiceError(401, 'SESSION_ALREADY_ROTATED', 'Session has already been rotated or revoked.');
+    }
+
+    appendServerAuditLog(db, {
+      workspaceId: String(prevRow.active_workspace_id),
+      actor,
+      action: 'auth_session_revoked',
+      resourceType: 'auth_session',
+      resourceId: input.previousSession.id,
+      details: `Revoked session (rotated) in workspace ${String(prevRow.active_workspace_id)}.`,
+    });
+
+    const configuredAbsMs = nowMs + config.sessionTtlMinutes * 60 * 1000;
+    const clampedAbsMs = Math.min(prevAbsMs, configuredAbsMs);
+    const configuredIdleMs = nowMs + Math.max(1, config.sessionIdleTimeoutMinutes ?? 30) * 60 * 1000;
+    const effectivePrevIdleMs = prevIdleMs ?? configuredIdleMs;
+    const clampedIdleMs = Math.min(clampedAbsMs, effectivePrevIdleMs, configuredIdleMs);
+
+    return createSession(db, config, {
+      userId: String(prevRow.user_id),
+      activeWorkspaceId: targetWorkspaceId,
+      authProvider: String(prevRow.auth_provider) as 'oidc' | 'dev_local',
+      rotatedFromSessionId: input.previousSession.id,
+      expiresAtOverride: new Date(clampedAbsMs).toISOString(),
+      idleExpiresAtOverride: new Date(clampedIdleMs).toISOString(),
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      nowIso,
+    });
   });
-  revokeSession(db, input.previousSession.id, actor, 'rotated');
-  return created;
 }
 
 export function switchSessionWorkspace(
@@ -576,19 +729,25 @@ export function switchSessionWorkspace(
   if (!wsId) {
     throw new AuthServiceError(400, 'WORKSPACE_REQUIRED', 'workspaceId is required.');
   }
-  if (!canAccessWorkspace(input.user, wsId)) {
-    throw new AuthServiceError(
-      403,
-      'WORKSPACE_FORBIDDEN',
-      'User does not hold verified membership in the requested workspace.',
-    );
-  }
-  return rotateSession(db, config, {
-    previousSession: input.session,
-    nextWorkspaceId: wsId,
-    ipAddress: input.ipAddress,
-    userAgent: input.userAgent,
-    actorLabel: `${input.user.globalRole}:${input.user.id}`,
+  return withWriteTransaction(db, () => {
+    const freshUser = getUserById(db, input.user.id);
+    if (!freshUser || freshUser.disabled) {
+      throw new AuthServiceError(403, 'USER_DISABLED', 'User account is disabled or unavailable.');
+    }
+    if (!canAccessWorkspace(freshUser, wsId)) {
+      throw new AuthServiceError(
+        403,
+        'WORKSPACE_FORBIDDEN',
+        'User does not hold verified membership in the requested workspace.',
+      );
+    }
+    return rotateSession(db, config, {
+      previousSession: input.session,
+      nextWorkspaceId: wsId,
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      actorLabel: `${freshUser.globalRole}:${freshUser.id}`,
+    });
   });
 }
 
@@ -613,33 +772,35 @@ export function updateUserRole(
       'Users cannot modify their own role. Ask another platform administrator.',
     );
   }
-  const target = getUserById(db, input.targetUserId);
-  if (!target) {
-    throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
-  }
-  const now = new Date().toISOString();
-  // Change ONLY the user's global role; never silently overwrite workspace-specific membership roles.
-  db.prepare('UPDATE auth_users SET global_role = ?, updated_at = ? WHERE id = ?').run(
-    input.nextRole,
-    now,
-    target.id,
-  );
-  // Revoke existing sessions on privilege change so the next request re-authenticates cleanly.
-  revokeAllSessionsForUser(
-    db,
-    target.id,
-    `${input.actorUser.globalRole}:${input.actorUser.id}`,
-    'global_role_changed',
-  );
-  appendServerAuditLog(db, {
-    workspaceId: null,
-    actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
-    action: 'auth_user_role_updated',
-    resourceType: 'auth_user',
-    resourceId: target.id,
-    details: `Changed global role of ${target.id} from ${target.globalRole} to ${input.nextRole} without altering workspace memberships.`,
+  return withWriteTransaction(db, () => {
+    const target = getUserById(db, input.targetUserId);
+    if (!target) {
+      throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
+    }
+    const now = new Date().toISOString();
+    // Change ONLY the user's global role; never silently overwrite workspace-specific membership roles.
+    db.prepare('UPDATE auth_users SET global_role = ?, updated_at = ? WHERE id = ?').run(
+      input.nextRole,
+      now,
+      target.id,
+    );
+    // Revoke existing sessions on privilege change so the next request re-authenticates cleanly.
+    revokeAllSessionsForUser(
+      db,
+      target.id,
+      `${input.actorUser.globalRole}:${input.actorUser.id}`,
+      'global_role_changed',
+    );
+    appendServerAuditLog(db, {
+      workspaceId: null,
+      actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
+      action: 'auth_user_role_updated',
+      resourceType: 'auth_user',
+      resourceId: target.id,
+      details: `Changed global role of ${target.id} from ${target.globalRole} to ${input.nextRole} without altering workspace memberships.`,
+    });
+    return getUserById(db, target.id)!;
   });
-  return getUserById(db, target.id)!;
 }
 
 export function setUserDisabled(
@@ -660,33 +821,35 @@ export function setUserDisabled(
       'Users cannot disable their own account.',
     );
   }
-  const target = getUserById(db, input.targetUserId);
-  if (!target) {
-    throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
-  }
-  const now = new Date().toISOString();
-  db.prepare('UPDATE auth_users SET disabled = ?, updated_at = ? WHERE id = ?').run(
-    input.disabled ? 1 : 0,
-    now,
-    target.id,
-  );
-  if (input.disabled) {
-    revokeAllSessionsForUser(
-      db,
+  return withWriteTransaction(db, () => {
+    const target = getUserById(db, input.targetUserId);
+    if (!target) {
+      throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
+    }
+    const now = new Date().toISOString();
+    db.prepare('UPDATE auth_users SET disabled = ?, updated_at = ? WHERE id = ?').run(
+      input.disabled ? 1 : 0,
+      now,
       target.id,
-      `${input.actorUser.globalRole}:${input.actorUser.id}`,
-      'user_disabled',
     );
-  }
-  appendServerAuditLog(db, {
-    workspaceId: null,
-    actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
-    action: input.disabled ? 'auth_user_disabled' : 'auth_user_enabled',
-    resourceType: 'auth_user',
-    resourceId: target.id,
-    details: `${input.disabled ? 'Disabled' : 'Enabled'} user account ${target.id}.`,
+    if (input.disabled) {
+      revokeAllSessionsForUser(
+        db,
+        target.id,
+        `${input.actorUser.globalRole}:${input.actorUser.id}`,
+        'user_disabled',
+      );
+    }
+    appendServerAuditLog(db, {
+      workspaceId: null,
+      actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
+      action: input.disabled ? 'auth_user_disabled' : 'auth_user_enabled',
+      resourceType: 'auth_user',
+      resourceId: target.id,
+      details: `${input.disabled ? 'Disabled' : 'Enabled'} user account ${target.id}.`,
+    });
+    return getUserById(db, target.id)!;
   });
-  return getUserById(db, target.id)!;
 }
 
 export function setWorkspaceMembershipRole(
@@ -715,30 +878,32 @@ export function setWorkspaceMembershipRole(
       'Users cannot modify their own workspace membership role.',
     );
   }
-  const target = getUserById(db, input.targetUserId);
-  if (!target) {
-    throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
-  }
-  ensureWorkspaceMembership(db, {
-    userId: target.id,
-    workspaceId: input.workspaceId,
-    role: input.role,
+  return withWriteTransaction(db, () => {
+    const target = getUserById(db, input.targetUserId);
+    if (!target) {
+      throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
+    }
+    ensureWorkspaceMembership(db, {
+      userId: target.id,
+      workspaceId: input.workspaceId,
+      role: input.role,
+    });
+    revokeAllSessionsForUser(
+      db,
+      target.id,
+      `${input.actorUser.globalRole}:${input.actorUser.id}`,
+      'workspace_role_changed',
+    );
+    appendServerAuditLog(db, {
+      workspaceId: input.workspaceId,
+      actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
+      action: 'workspace_membership_updated',
+      resourceType: 'workspace_membership',
+      resourceId: `${input.workspaceId}:${target.id}`,
+      details: `Set workspace role of ${target.id} in ${input.workspaceId} to ${input.role}.`,
+    });
+    return getUserById(db, target.id)!;
   });
-  revokeAllSessionsForUser(
-    db,
-    target.id,
-    `${input.actorUser.globalRole}:${input.actorUser.id}`,
-    'workspace_role_changed',
-  );
-  appendServerAuditLog(db, {
-    workspaceId: input.workspaceId,
-    actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
-    action: 'workspace_membership_updated',
-    resourceType: 'workspace_membership',
-    resourceId: `${input.workspaceId}:${target.id}`,
-    details: `Set workspace role of ${target.id} in ${input.workspaceId} to ${input.role}.`,
-  });
-  return getUserById(db, target.id)!;
 }
 
 export function removeWorkspaceMembership(
@@ -756,29 +921,31 @@ export function removeWorkspaceMembership(
       'Only platform administrators can remove workspace memberships.',
     );
   }
-  const target = getUserById(db, input.targetUserId);
-  if (!target) {
-    throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
-  }
-  db.prepare('DELETE FROM workspace_memberships WHERE user_id = ? AND workspace_id = ?').run(
-    target.id,
-    input.workspaceId,
-  );
-  revokeAllSessionsForUser(
-    db,
-    target.id,
-    `${input.actorUser.globalRole}:${input.actorUser.id}`,
-    'workspace_membership_revoked',
-  );
-  appendServerAuditLog(db, {
-    workspaceId: input.workspaceId,
-    actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
-    action: 'workspace_membership_removed',
-    resourceType: 'workspace_membership',
-    resourceId: `${input.workspaceId}:${target.id}`,
-    details: `Removed membership of ${target.id} from workspace ${input.workspaceId}.`,
+  return withWriteTransaction(db, () => {
+    const target = getUserById(db, input.targetUserId);
+    if (!target) {
+      throw new AuthServiceError(404, 'USER_NOT_FOUND', 'Target user not found.');
+    }
+    db.prepare('DELETE FROM workspace_memberships WHERE user_id = ? AND workspace_id = ?').run(
+      target.id,
+      input.workspaceId,
+    );
+    revokeAllSessionsForUser(
+      db,
+      target.id,
+      `${input.actorUser.globalRole}:${input.actorUser.id}`,
+      'workspace_membership_revoked',
+    );
+    appendServerAuditLog(db, {
+      workspaceId: input.workspaceId,
+      actor: `${input.actorUser.globalRole}:${input.actorUser.id}`,
+      action: 'workspace_membership_removed',
+      resourceType: 'workspace_membership',
+      resourceId: `${input.workspaceId}:${target.id}`,
+      details: `Removed membership of ${target.id} from workspace ${input.workspaceId}.`,
+    });
+    return getUserById(db, target.id)!;
   });
-  return getUserById(db, target.id)!;
 }
 
 /**
@@ -822,105 +989,82 @@ export function createDevLocalSession(
   const normalizedEmail = input.email.trim().toLowerCase();
   const subject = `dev-local:${normalizedEmail}`;
 
-  const existing = db
-    .prepare('SELECT * FROM auth_users WHERE issuer = ? AND subject = ?')
-    .get('urn:aegislab:dev-local', subject) as Record<string, unknown> | undefined;
+  return withWriteTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT * FROM auth_users WHERE issuer = ? AND subject = ?')
+      .get('urn:aegislab:dev-local', subject) as Record<string, unknown> | undefined;
 
-  let user: AuthUser;
-  if (existing) {
-    const existingRole = String(existing.global_role) as UserRole;
-    if (Boolean(existing.disabled)) {
-      throw new AuthServiceError(403, 'USER_DISABLED', 'User account is disabled.');
+    let user: AuthUser;
+    if (existing) {
+      const existingRole = String(existing.global_role) as UserRole;
+      if (Boolean(existing.disabled)) {
+        throw new AuthServiceError(403, 'USER_DISABLED', 'User account is disabled.');
+      }
+      if (existingRole !== input.role) {
+        throw new AuthServiceError(
+          403,
+          'DEV_ROLE_ESCALATION_FORBIDDEN',
+          'Existing user roles cannot be changed via development sign-in.',
+        );
+      }
+      const existingUser = mapUserRow(db, existing);
+      if (!existingUser.workspaceIds.includes(workspaceId)) {
+        throw new AuthServiceError(
+          403,
+          'WORKSPACE_FORBIDDEN',
+          'Existing user does not hold membership in the requested workspace.',
+        );
+      }
+      const existingWorkspaceRole = existingUser.workspaceRoles?.[workspaceId];
+      if (!existingWorkspaceRole || existingWorkspaceRole !== input.role) {
+        throw new AuthServiceError(
+          403,
+          'DEV_ROLE_ESCALATION_FORBIDDEN',
+          'Requested role does not match the existing user\'s membership role in this workspace.',
+        );
+      }
+      user = existingUser;
+    } else {
+      const emailCollision = db
+        .prepare('SELECT id, issuer FROM auth_users WHERE LOWER(email) = ? LIMIT 1')
+        .get(normalizedEmail) as { id: string; issuer: string } | undefined;
+      if (emailCollision) {
+        appendServerAuditLog(db, {
+          workspaceId,
+          actor: 'system:dev-auth',
+          action: 'dev_account_collision_blocked',
+          resourceType: 'auth_user',
+          resourceId: emailCollision.id,
+          details: 'Blocked development sign-in because an account with this email already exists under another issuer/subject.',
+        });
+        throw new AuthServiceError(
+          409,
+          'ACCOUNT_COLLISION',
+          'An account with this email already exists under a different identity provider subject.',
+        );
+      }
+      const ws = db
+        .prepare('SELECT id FROM workspaces WHERE id = ?')
+        .get(workspaceId) as { id: string } | undefined;
+      if (!ws) {
+        throw new AuthServiceError(404, 'WORKSPACE_NOT_FOUND', 'Requested workspace does not exist.');
+      }
+      user = upsertUser(db, {
+        subject,
+        issuer: 'urn:aegislab:dev-local',
+        email: normalizedEmail,
+        displayName: input.displayName.trim(),
+        globalRole: input.role,
+        workspaceId,
+      });
     }
-    if (existingRole !== input.role) {
-      throw new AuthServiceError(
-        403,
-        'DEV_ROLE_ESCALATION_FORBIDDEN',
-        'Existing user roles cannot be changed via development sign-in.',
-      );
-    }
-    const existingUser = mapUserRow(db, existing);
-    if (!existingUser.workspaceIds.includes(workspaceId)) {
-      throw new AuthServiceError(
-        403,
-        'WORKSPACE_FORBIDDEN',
-        'Existing user does not hold membership in the requested workspace.',
-      );
-    }
-    const existingWorkspaceRole = existingUser.workspaceRoles?.[workspaceId];
-    if (!existingWorkspaceRole || existingWorkspaceRole !== input.role) {
-      throw new AuthServiceError(
-        403,
-        'DEV_ROLE_ESCALATION_FORBIDDEN',
-        'Requested role does not match the existing user\'s membership role in this workspace.',
-      );
-    }
-    user = existingUser;
-  } else {
-    const ws = db
-      .prepare('SELECT id FROM workspaces WHERE id = ?')
-      .get(workspaceId) as { id: string } | undefined;
-    if (!ws) {
-      throw new AuthServiceError(404, 'WORKSPACE_NOT_FOUND', 'Requested workspace does not exist.');
-    }
-    user = upsertUser(db, {
-      subject,
-      issuer: 'urn:aegislab:dev-local',
-      email: normalizedEmail,
-      displayName: input.displayName.trim(),
-      globalRole: input.role,
-      workspaceId,
+
+    return createSession(db, config, {
+      userId: user.id,
+      activeWorkspaceId: workspaceId,
+      authProvider: 'dev_local',
     });
-  }
-
-  return createSession(db, config, {
-    userId: user.id,
-    activeWorkspaceId: workspaceId,
-    authProvider: 'dev_local',
   });
-}
-
-export interface OidcPkceRequest {
-  authorizationEndpoint: string;
-  state: string;
-  nonce: string;
-  codeVerifier: string;
-  codeChallenge: string;
-  redirectUri: string;
-}
-
-/**
- * Builds an OIDC Authorization Code + PKCE S256 initiation contract strictly when
- * OIDC environment configuration is complete. Returns null otherwise.
- * Never fabricates tokens or verifies external providers offline.
- */
-export function buildOidcAuthorizationRequest(config: ServerConfig): OidcPkceRequest | null {
-  if (!config.oidc.configured || !config.oidc.issuerUrl || !config.oidc.clientId || !config.oidc.redirectUri) {
-    return null;
-  }
-  const state = randomBytes(24).toString('base64url');
-  const nonce = randomBytes(24).toString('base64url');
-  const codeVerifier = randomBytes(32).toString('base64url');
-  const codeChallenge = createHash('sha256').update(codeVerifier, 'ascii').digest('base64url');
-
-  const url = new URL(`${config.oidc.issuerUrl.replace(/\/+$/, '')}/authorize`);
-  url.searchParams.set('response_type', 'code');
-  url.searchParams.set('client_id', config.oidc.clientId);
-  url.searchParams.set('redirect_uri', config.oidc.redirectUri);
-  url.searchParams.set('scope', 'openid profile email');
-  url.searchParams.set('state', state);
-  url.searchParams.set('nonce', nonce);
-  url.searchParams.set('code_challenge', codeChallenge);
-  url.searchParams.set('code_challenge_method', 'S256');
-
-  return {
-    authorizationEndpoint: url.toString(),
-    state,
-    nonce,
-    codeVerifier,
-    codeChallenge,
-    redirectUri: config.oidc.redirectUri,
-  };
 }
 
 export function getAuthStatusSnapshot(

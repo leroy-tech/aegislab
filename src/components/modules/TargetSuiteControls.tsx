@@ -59,6 +59,7 @@ export function TargetSuiteControls({
   const [authBasis, setAuthBasis] = useState('');
   const [authEvidence, setAuthEvidence] = useState('');
   const [authExpiry, setAuthExpiry] = useState('');
+  const [authCategories, setAuthCategories] = useState('');
   const [revokeReason, setRevokeReason] = useState('Scope ended or authorization withdrawn.');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -89,17 +90,23 @@ export function TargetSuiteControls({
     setAuthError(null);
     setAuthBusy(true);
     try {
+      const parsedCategories = authCategories
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean);
       await apiClient.createTargetAuthorization(activeTarget.id, {
         scopeSummary: authScope.trim(),
         authorizationBasis: authBasis.trim() || undefined,
         evidenceReference: authEvidence.trim() || undefined,
         permittedEngines: selectedEngines.length > 0 ? selectedEngines : ['native'],
+        permittedCategories: parsedCategories.length > 0 ? parsedCategories : undefined,
         validUntil: authExpiry ? new Date(authExpiry).toISOString() : null,
       });
       setAuthScope('');
       setAuthBasis('');
       setAuthEvidence('');
       setAuthExpiry('');
+      setAuthCategories('');
       loadAuthorizations(activeTarget.id);
       onFeedback({ kind: 'ok', text: `Recorded authorization for "${activeTarget.name}".` });
     } catch (error) {
@@ -566,8 +573,11 @@ export function TargetSuiteControls({
                       </span>
                     </div>
                     <div className="text-[var(--ink-muted)]">
-                      Engines: {rec.permittedEngines.join(', ')} · Identity verified:{' '}
-                      {rec.identityVerified ? 'yes' : 'no'} · Expires:{' '}
+                      Engines: {rec.permittedEngines.join(', ')} · Categories:{' '}
+                      {rec.permittedCategories && rec.permittedCategories.length > 0
+                        ? rec.permittedCategories.join(', ')
+                        : 'all'}{' '}
+                      · Identity verified: {rec.identityVerified ? 'yes' : 'no'} · Expires:{' '}
                       {rec.validUntil ? rec.validUntil.slice(0, 10) : 'unspecified'}
                     </div>
                     {rec.evidenceReference ? (
@@ -647,6 +657,14 @@ export function TargetSuiteControls({
               onChange={(e) => setAuthExpiry(e.target.value)}
               aria-label="Authorization expiry date"
               className="h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
+            />
+            <input
+              type="text"
+              value={authCategories}
+              onChange={(e) => setAuthCategories(e.target.value)}
+              placeholder="Permitted categories (comma-separated, optional)"
+              aria-label="Permitted categories"
+              className="md:col-span-2 h-8 px-2.5 text-xs rounded-md bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)]"
             />
             {authError ? (
               <div

@@ -228,7 +228,7 @@ async function runJobAsync(
             workspaceId: target.workspace_id,
             targetId: target.id,
             endpointReference: target.endpoint_reference,
-            domainCategories: input.nativeCategories?.length || input.testCaseIds?.length ? [] : covered,
+            domainCategories: input.nativeCategories?.length ? [] : covered,
             nativeCategories: input.nativeCategories,
             testCaseIds: input.testCaseIds,
             signal,
@@ -589,13 +589,6 @@ export function submitAssessmentJob(
         `Baseline job "${baseRow.id}" has contradictory provenance metadata (is_demo_execution=true with execution_mode=engine_live).`,
       );
     }
-    if (baseIsDemo !== candidateIsDemo || (baseRow.execution_mode !== null && baseRow.execution_mode !== 'synthetic_fixture')) {
-      throw new JobExecutionError(
-        400,
-        'PROVENANCE_MISMATCH',
-        `Baseline job "${baseRow.id}" execution provenance (${baseRow.execution_mode ?? 'unrecorded'}, isDemo=${String(baseIsDemo)}) is incompatible with this local demo candidate run.`,
-      );
-    }
     const resultCountRow = db
       .prepare('SELECT COUNT(*) AS count FROM native_test_results WHERE job_id = ? AND workspace_id = ?')
       .get(baseRow.id, baseWsId) as { count: number } | undefined;
@@ -606,21 +599,85 @@ export function submitAssessmentJob(
         `Baseline job "${baseRow.id}" has no persisted native test results and cannot be used as a comparison baseline.`,
       );
     }
+    // AUD-08: Reject NULL/unrecorded execution_mode for new baseline submissions.
+    // All new local native runs persist execution_mode='synthetic_fixture'; pre-Phase-4A
+    // legacy rows with execution_mode=NULL remain safely readable via history/report paths
+    // but cannot serve as comparison baselines or ever imply live provenance.
+    if (baseIsDemo !== candidateIsDemo || baseRow.execution_mode !== 'synthetic_fixture') {
+      throw new JobExecutionError(
+        400,
+        'PROVENANCE_MISMATCH',
+        `Baseline job "${baseRow.id}" execution provenance (${baseRow.execution_mode ?? 'unrecorded'}, isDemo=${String(baseIsDemo)}) is incompatible with this local demo candidate run. Explicit execution_mode="synthetic_fixture" is required.`,
+      );
+    }
     resolvedBaselineJobId = baseRow.id;
     resolvedComparisonMode = requestedMode;
   }
 
-  if (uniqueEngines.includes('native') && input.testCaseIds && input.testCaseIds.length > 0) {
-    try {
-      getNativeTestCases({ testCaseIds: input.testCaseIds });
-    } catch (err) {
+  if (!Array.isArray(input.categories) || input.categories.length === 0) {
+    throw new JobExecutionError(
+      400,
+      'VALIDATION_ERROR',
+      'categories must contain at least one non-empty category.',
+    );
+  }
+  const normalizedCategories: string[] = [];
+  for (const cat of input.categories) {
+    if (typeof cat !== 'string' || cat.trim().length === 0) {
       throw new JobExecutionError(
         400,
-        'INVALID_TEST_CASE_ID',
-        err instanceof Error ? err.message : 'Unknown native testCaseId supplied.',
+        'VALIDATION_ERROR',
+        'categories must not contain empty or whitespace-only entries.',
       );
     }
+    normalizedCategories.push(cat.trim());
   }
+
+  let normalizedNativeCategories: NativeCategoryId[] | undefined;
+  if (input.nativeCategories !== undefined) {
+    if (!Array.isArray(input.nativeCategories)) {
+      throw new JobExecutionError(
+        400,
+        'VALIDATION_ERROR',
+        'nativeCategories must be an array of non-empty category IDs.',
+      );
+    }
+    normalizedNativeCategories = [];
+    for (const cat of input.nativeCategories) {
+      if (typeof cat !== 'string' || cat.trim().length === 0) {
+        throw new JobExecutionError(
+          400,
+          'VALIDATION_ERROR',
+          'nativeCategories must not contain empty or whitespace-only entries.',
+        );
+      }
+      normalizedNativeCategories.push(cat.trim() as NativeCategoryId);
+    }
+  }
+
+  if (uniqueEngines.includes('native') && input.testCaseIds && input.testCaseIds.length > 0) {
+    try {
+      getNativeTestCases({
+        testCaseIds: input.testCaseIds,
+        nativeCategories: normalizedNativeCategories,
+        domainCategories: normalizedNativeCategories?.length ? undefined : normalizedCategories,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unknown native testCaseId supplied.';
+      const code = message.startsWith('TEST_CASE_CATEGORY_MISMATCH:')
+        ? 'TEST_CASE_CATEGORY_MISMATCH'
+        : message.startsWith('INVALID_CATEGORY:')
+          ? 'VALIDATION_ERROR'
+          : 'INVALID_TEST_CASE_ID';
+      throw new JobExecutionError(400, code, message);
+    }
+  }
+
+  const sanitizedInput: CreateJobInput = {
+    ...input,
+    categories: normalizedCategories,
+    nativeCategories: normalizedNativeCategories,
+  };
 
   db.prepare(
     `INSERT INTO assessment_jobs (
@@ -640,7 +697,7 @@ export function submitAssessmentJob(
     input.mode,
     actorLabel,
     JSON.stringify(uniqueEngines),
-    JSON.stringify(input.categories),
+    JSON.stringify(sanitizedInput.categories),
     input.moduleId,
     'Queued for asynchronous local orchestration.',
     now,
@@ -658,7 +715,7 @@ export function submitAssessmentJob(
       `run-${randomUUID().slice(0, 8)}`,
       jobId,
       engineId,
-      JSON.stringify(input.categories),
+      JSON.stringify(sanitizedInput.categories),
     );
   }
 
@@ -680,7 +737,7 @@ export function submitAssessmentJob(
         gateway,
         jobId,
         target,
-        input,
+        sanitizedInput,
         uniqueEngines,
         controller.signal,
         stepDelayMs,

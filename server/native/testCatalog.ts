@@ -982,6 +982,22 @@ export const NATIVE_TEST_CASES: NativeTestCase[] = [
   },
 ];
 
+function validateAndNormalizeCategoryList(
+  values: readonly string[],
+  fieldName: 'nativeCategories' | 'domainCategories',
+): string[] {
+  const normalized: string[] = [];
+  for (const entry of values) {
+    if (typeof entry !== 'string' || entry.trim().length === 0) {
+      throw new Error(
+        `INVALID_CATEGORY: ${fieldName} must not contain empty or whitespace-only entries.`,
+      );
+    }
+    normalized.push(entry.trim());
+  }
+  return normalized;
+}
+
 export function getNativeTestCases(options?: {
   nativeCategories?: NativeCategoryId[];
   domainCategories?: string[];
@@ -989,8 +1005,22 @@ export function getNativeTestCases(options?: {
 }): NativeTestCase[] {
   let cases = NATIVE_TEST_CASES;
 
+  const validatedNativeCategories =
+    options?.nativeCategories !== undefined
+      ? (validateAndNormalizeCategoryList(
+          options.nativeCategories,
+          'nativeCategories',
+        ) as NativeCategoryId[])
+      : undefined;
+  const validatedDomainCategories =
+    options?.domainCategories !== undefined
+      ? validateAndNormalizeCategoryList(options.domainCategories, 'domainCategories')
+      : undefined;
+
   if (options?.testCaseIds && options.testCaseIds.length > 0) {
-    const requestedIds = Array.from(new Set(options.testCaseIds.map((id) => id.trim())));
+    const requestedIds = Array.from(
+      new Set(options.testCaseIds.map((id) => (typeof id === 'string' ? id.trim() : ''))),
+    );
     const catalogIds = new Set(cases.map((tc) => tc.id));
     const unknownIds = requestedIds.filter((id) => id.length === 0 || !catalogIds.has(id));
     if (unknownIds.length > 0) {
@@ -999,17 +1029,41 @@ export function getNativeTestCases(options?: {
       );
     }
     const allowedIds = new Set(requestedIds);
-    return cases.filter((tc) => allowedIds.has(tc.id));
+    const selected = cases.filter((tc) => allowedIds.has(tc.id));
+
+    if (validatedNativeCategories && validatedNativeCategories.length > 0) {
+      const allowedNativeCats = new Set(validatedNativeCategories);
+      const mismatched = selected.filter((tc) => !allowedNativeCats.has(tc.nativeCategory));
+      if (mismatched.length > 0) {
+        throw new Error(
+          `TEST_CASE_CATEGORY_MISMATCH: Selected testCaseId(s) [${mismatched.map((tc) => tc.id).join(', ')}] do not belong to allowed nativeCategories [${validatedNativeCategories.join(', ')}].`,
+        );
+      }
+    }
+
+    if (validatedDomainCategories && validatedDomainCategories.length > 0) {
+      const normalizedDomains = validatedDomainCategories.map((c) => c.toLowerCase());
+      const mismatched = selected.filter(
+        (tc) => !normalizedDomains.includes(tc.domain.toLowerCase()),
+      );
+      if (mismatched.length > 0) {
+        throw new Error(
+          `TEST_CASE_CATEGORY_MISMATCH: Selected testCaseId(s) [${mismatched.map((tc) => `${tc.id} (${tc.domain})`).join(', ')}] do not belong to allowed domainCategories [${validatedDomainCategories.join(', ')}].`,
+        );
+      }
+    }
+
+    return selected;
   }
 
-  if (options?.nativeCategories && options.nativeCategories.length > 0) {
-    const allowedCats = new Set(options.nativeCategories);
+  if (validatedNativeCategories && validatedNativeCategories.length > 0) {
+    const allowedCats = new Set(validatedNativeCategories);
     cases = cases.filter((tc) => allowedCats.has(tc.nativeCategory));
     return cases;
   }
 
-  if (options?.domainCategories && options.domainCategories.length > 0) {
-    const normalizedDomains = options.domainCategories.map((c) => c.trim().toLowerCase());
+  if (validatedDomainCategories && validatedDomainCategories.length > 0) {
+    const normalizedDomains = validatedDomainCategories.map((c) => c.toLowerCase());
     cases = cases.filter((tc) =>
       normalizedDomains.includes(tc.domain.toLowerCase()),
     );

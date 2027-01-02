@@ -40,10 +40,12 @@ import {
   getRemediationById,
   listFindings,
   listFindingsPage,
+  listJobFindingsForReport,
   listRemediations,
   listRemediationsPage,
   recordRemediationRetestAudit,
   remediationHasVerifiedLiveRetest,
+  withReadSnapshot,
 } from '../services/remediationService';
 import {
   buildSarifExport,
@@ -1022,14 +1024,29 @@ export function createApiRouter(
       return;
     }
 
-    const results = getNativeResultsForJob(db, job.id, job.workspaceId);
-    const findings = listFindingsPage(db, {
-      jobId: job.id,
-      workspaceIds: [job.workspaceId],
-      limit: 500,
-      offset: 0,
-    }).items;
-    const report = buildNativeJobReport(job, results, findings);
+    const MAX_REPORT_FINDINGS = 50000;
+    const { results, allFindings, totalFindingsCount, findingsTruncated } = withReadSnapshot(
+      db,
+      () => {
+        const snapshotResults = getNativeResultsForJob(db, job.id, job.workspaceId);
+        const snapshotFindings = listJobFindingsForReport(db, {
+          jobId: job.id,
+          workspaceId: job.workspaceId,
+          maxFindings: MAX_REPORT_FINDINGS,
+        });
+        return {
+          results: snapshotResults,
+          allFindings: snapshotFindings.items,
+          totalFindingsCount: snapshotFindings.totalCount,
+          findingsTruncated: snapshotFindings.truncated,
+        };
+      },
+    );
+
+    const report = buildNativeJobReport(job, results, allFindings, {
+      totalFindingsCount,
+      findingsTruncated,
+    });
     const safeJobId = job.id.replace(/[^a-zA-Z0-9_-]/g, '_');
 
     appendServerAuditLog(db, {
@@ -1038,8 +1055,12 @@ export function createApiRouter(
       action: 'assessment_report_exported',
       resourceType: 'assessment_job',
       resourceId: job.id,
-      details: `Exported ${parsedFormat.data} report (${results.length} test results, ${findings.length} findings).`,
+      details: `Exported ${parsedFormat.data} report (${results.length} test results, ${allFindings.length}/${totalFindingsCount} findings${findingsTruncated ? ', TRUNCATED' : ''}).`,
     });
+
+    res.setHeader('X-AegisLab-Total-Findings', String(report.findingsPagination.totalCount));
+    res.setHeader('X-AegisLab-Returned-Findings', String(report.findingsPagination.returnedCount));
+    res.setHeader('X-AegisLab-Findings-Truncated', String(report.findingsPagination.truncated));
 
     if (parsedFormat.data === 'csv') {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1130,6 +1151,20 @@ export function createApiRouter(
             .map((r) => r.testCaseId)
         : baselineResults.map((r) => r.testCaseId));
 
+    const retestTestCaseIds =
+      !parsed.data.nativeCategories && derivedTestCaseIds.length > 0
+        ? derivedTestCaseIds
+        : undefined;
+    const derivedDomainSet = new Set(
+      retestTestCaseIds
+        ? baselineResults
+            .filter((r) => retestTestCaseIds.includes(r.testCaseId))
+            .map((r) => r.domain)
+        : baseline.categories,
+    );
+    const retestCategories =
+      derivedDomainSet.size > 0 ? Array.from(derivedDomainSet) : baseline.categories;
+
     try {
       const job = submitAssessmentJob(
         db,
@@ -1142,13 +1177,10 @@ export function createApiRouter(
           comparisonMode: 'same_target_retest',
           mode: baseline.mode,
           selectedEngines: ['native'],
-          categories: baseline.categories,
+          categories: retestCategories,
           moduleId: `native-retest:${baseline.id}`,
           nativeCategories: parsed.data.nativeCategories,
-          testCaseIds:
-            !parsed.data.nativeCategories && derivedTestCaseIds.length > 0
-              ? derivedTestCaseIds
-              : undefined,
+          testCaseIds: retestTestCaseIds,
         },
         { actor: getActorLabel(req) },
       );
@@ -1698,6 +1730,10 @@ export function createApiRouter(
       }
       if (error instanceof Error && error.message.startsWith('WORKSPACE_FORBIDDEN:')) {
         res.status(403).json({ error: error.message.slice('WORKSPACE_FORBIDDEN:'.length), code: 'WORKSPACE_FORBIDDEN' });
+        return;
+      }
+      if (error instanceof Error && error.message.startsWith('CROSS_TARGET_RETEST_REJECTED:')) {
+        res.status(400).json({ error: error.message.slice('CROSS_TARGET_RETEST_REJECTED:'.length), code: 'CROSS_TARGET_RETEST_REJECTED' });
         return;
       }
       res.status(500).json({ error: 'Unable to enqueue retest check.', code: 'INTERNAL_ERROR' });

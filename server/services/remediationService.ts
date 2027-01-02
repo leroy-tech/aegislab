@@ -21,6 +21,23 @@ import {
   normalizeRequiredIdentity,
   normalizeRequiredWorkspaceId,
 } from './jobManager';
+import { parseNativeFingerprint } from '../native/evaluator';
+
+function normalizeRequiredEntityId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || value !== trimmed) return null;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function normalizeRequiredFingerprint(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || value !== trimmed) return null;
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+  return trimmed;
+}
 
 /**
  * Authoritative finding workspace SQL expression: requires BOTH the parent
@@ -366,89 +383,188 @@ export function getFindingInvestigationNotes(
   return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+const FINDING_ENRICH_BATCH_SIZE = 400;
+
+/**
+ * Executes a read-only callback inside a SQLite DEFERRED transaction so multiple
+ * SELECT statements observe one consistent snapshot in WAL mode without taking
+ * a write lock. Always releases the transaction on success and error.
+ */
+export function withReadSnapshot<T>(db: DatabaseSync, fn: () => T): T {
+  const alreadyInTransaction =
+    typeof (db as { isTransaction?: boolean }).isTransaction === 'boolean'
+      ? Boolean((db as { isTransaction?: boolean }).isTransaction)
+      : false;
+  if (alreadyInTransaction) {
+    return fn();
+  }
+  db.exec('BEGIN DEFERRED');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback errors if the transaction was already closed by SQLite.
+    }
+    throw err;
+  }
+}
+
+export function enrichFindingRowsBatch(
+  db: DatabaseSync,
+  rows: Array<Record<string, unknown>>,
+  options?: { includeNotes?: boolean; includeRemediations?: boolean },
+): NormalizedFinding[] {
+  if (rows.length === 0) return [];
+
+  const correlationsByFinding = new Map<string, Set<string>>();
+  const evidenceByFinding = new Map<string, NonNullable<NormalizedFinding['evidence']>>();
+  const remCountByFinding = new Map<string, number>();
+
+  for (let start = 0; start < rows.length; start += FINDING_ENRICH_BATCH_SIZE) {
+    const chunk = rows.slice(start, start + FINDING_ENRICH_BATCH_SIZE);
+    const ids = chunk.map((r) => String(r.id));
+    const chunkIdSet = new Set(ids);
+    const placeholders = ids.map(() => '?').join(', ');
+
+    // Use UNION instead of OR so SQLite can resolve both branches efficiently.
+    // Total bound parameters = 2 * ids.length <= 800 (below SQLite's 999 legacy limit).
+    const corrRows = db
+      .prepare(
+        `SELECT primary_finding_id, related_finding_id
+         FROM finding_correlations
+         WHERE primary_finding_id IN (${placeholders})
+         UNION
+         SELECT primary_finding_id, related_finding_id
+         FROM finding_correlations
+         WHERE related_finding_id IN (${placeholders})`,
+      )
+      .all(...ids, ...ids) as Array<{
+      primary_finding_id: string;
+      related_finding_id: string;
+    }>;
+
+    for (const c of corrRows) {
+      const pId = String(c.primary_finding_id);
+      const rId = String(c.related_finding_id);
+      if (chunkIdSet.has(pId)) {
+        let set = correlationsByFinding.get(pId);
+        if (!set) {
+          set = new Set<string>();
+          correlationsByFinding.set(pId, set);
+        }
+        set.add(rId);
+      }
+      if (chunkIdSet.has(rId)) {
+        let set = correlationsByFinding.get(rId);
+        if (!set) {
+          set = new Set<string>();
+          correlationsByFinding.set(rId, set);
+        }
+        set.add(pId);
+      }
+    }
+
+    const evidenceRows = db
+      .prepare(
+        `SELECT id, finding_id, evidence_type, content, redacted, artifact_ref, created_at
+         FROM finding_evidence
+         WHERE finding_id IN (${placeholders})
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(...ids) as Array<Record<string, unknown>>;
+
+    for (const ev of evidenceRows) {
+      const fid = String(ev.finding_id);
+      let list = evidenceByFinding.get(fid);
+      if (!list) {
+        list = [];
+        evidenceByFinding.set(fid, list);
+      }
+      list.push({
+        id: String(ev.id),
+        findingId: fid,
+        evidenceType: String(ev.evidence_type) as NonNullable<NormalizedFinding['evidence']>[number]['evidenceType'],
+        content: String(ev.content),
+        redacted: Boolean(ev.redacted),
+        artifactRef: ev.artifact_ref ? String(ev.artifact_ref) : null,
+        createdAt: String(ev.created_at),
+      });
+    }
+
+    const remCountRows = db
+      .prepare(
+        `SELECT finding_id, COUNT(*) AS count
+         FROM remediation_items
+         WHERE finding_id IN (${placeholders})
+         GROUP BY finding_id`,
+      )
+      .all(...ids) as Array<{ finding_id: string; count: number }>;
+
+    for (const rc of remCountRows) {
+      remCountByFinding.set(String(rc.finding_id), Number(rc.count));
+    }
+  }
+
+  return rows.map((row) => {
+    const id = String(row.id);
+    const finding: NormalizedFinding = {
+      id,
+      jobId: String(row.job_id),
+      engineId: String(row.engine_id) as EngineId,
+      targetId: String(row.target_id),
+      workspaceId: row.workspace_id ? String(row.workspace_id) : undefined,
+      targetName: row.target_name ? String(row.target_name) : null,
+      targetKind: row.target_kind ? (String(row.target_kind) as TargetKind) : null,
+      jobState: row.job_state ? (String(row.job_state) as JobState) : null,
+      jobMode: row.job_mode ? (String(row.job_mode) as OperatingMode) : null,
+      suiteId: row.job_suite_id ? String(row.job_suite_id) : null,
+      domain: String(row.domain),
+      category: String(row.category),
+      title: String(row.title),
+      description: String(row.description),
+      severity: String(row.severity) as RiskSeverity,
+      status: String(row.status) as FindingStatus,
+      fingerprint: String(row.fingerprint),
+      provenance: String(row.provenance) as NormalizedFinding['provenance'],
+      remediationSummary: String(row.remediation_summary),
+      findingKind: row.finding_kind ? (String(row.finding_kind) as NormalizedFinding['findingKind']) : null,
+      originalCategory: row.original_category ? String(row.original_category) : null,
+      originalSeverity: row.original_severity ? String(row.original_severity) : null,
+      confidenceLabel: row.confidence_label ? String(row.confidence_label) : null,
+      executionMode: row.execution_mode ? (String(row.execution_mode) as ExecutionMode) : null,
+      engineVersion: row.engine_version ? String(row.engine_version) : null,
+      evidenceExcerpt: row.evidence_excerpt ? String(row.evidence_excerpt) : null,
+      rawOutputSha256: row.raw_output_sha256 ? String(row.raw_output_sha256) : null,
+      correlatedFindingIds: Array.from(correlationsByFinding.get(id) ?? []),
+      evidence: evidenceByFinding.get(id) ?? [],
+      remediationCount: remCountByFinding.get(id) ?? 0,
+      createdAt: String(row.created_at),
+      updatedAt: row.updated_at ? String(row.updated_at) : String(row.created_at),
+    };
+
+    if (options?.includeNotes) {
+      finding.investigationNotes = getFindingInvestigationNotes(db, id, finding.workspaceId);
+    }
+    if (options?.includeRemediations) {
+      finding.remediations = listRemediations(db, {
+        findingId: id,
+        workspaceIds: finding.workspaceId ? [finding.workspaceId] : [],
+      });
+    }
+    return finding;
+  });
+}
+
 export function mapEnrichedFindingRow(
   db: DatabaseSync,
   row: Record<string, unknown>,
   options?: { includeNotes?: boolean; includeRemediations?: boolean },
 ): NormalizedFinding {
-  const id = String(row.id);
-  const corrRows = db
-    .prepare(
-      `SELECT CASE
-                WHEN primary_finding_id = ? THEN related_finding_id
-                ELSE primary_finding_id
-              END AS linked_id
-       FROM finding_correlations
-       WHERE primary_finding_id = ? OR related_finding_id = ?`,
-    )
-    .all(id, id, id) as Array<{ linked_id: string }>;
-
-  const evidenceRows = db
-    .prepare(
-      `SELECT id, finding_id, evidence_type, content, redacted, artifact_ref, created_at
-       FROM finding_evidence
-       WHERE finding_id = ?
-       ORDER BY created_at ASC`,
-    )
-    .all(id) as Array<Record<string, unknown>>;
-
-  const remCountRow = db
-    .prepare('SELECT COUNT(*) AS count FROM remediation_items WHERE finding_id = ?')
-    .get(id) as { count: number };
-
-  const finding: NormalizedFinding = {
-    id,
-    jobId: String(row.job_id),
-    engineId: String(row.engine_id) as EngineId,
-    targetId: String(row.target_id),
-    workspaceId: row.workspace_id ? String(row.workspace_id) : undefined,
-    targetName: row.target_name ? String(row.target_name) : null,
-    targetKind: row.target_kind ? (String(row.target_kind) as TargetKind) : null,
-    jobState: row.job_state ? (String(row.job_state) as JobState) : null,
-    jobMode: row.job_mode ? (String(row.job_mode) as OperatingMode) : null,
-    suiteId: row.job_suite_id ? String(row.job_suite_id) : null,
-    domain: String(row.domain),
-    category: String(row.category),
-    title: String(row.title),
-    description: String(row.description),
-    severity: String(row.severity) as RiskSeverity,
-    status: String(row.status) as FindingStatus,
-    fingerprint: String(row.fingerprint),
-    provenance: String(row.provenance) as NormalizedFinding['provenance'],
-    remediationSummary: String(row.remediation_summary),
-    findingKind: row.finding_kind ? (String(row.finding_kind) as NormalizedFinding['findingKind']) : null,
-    originalCategory: row.original_category ? String(row.original_category) : null,
-    originalSeverity: row.original_severity ? String(row.original_severity) : null,
-    confidenceLabel: row.confidence_label ? String(row.confidence_label) : null,
-    executionMode: row.execution_mode ? (String(row.execution_mode) as ExecutionMode) : null,
-    engineVersion: row.engine_version ? String(row.engine_version) : null,
-    evidenceExcerpt: row.evidence_excerpt ? String(row.evidence_excerpt) : null,
-    rawOutputSha256: row.raw_output_sha256 ? String(row.raw_output_sha256) : null,
-    correlatedFindingIds: Array.from(new Set(corrRows.map((c) => c.linked_id))),
-    evidence: evidenceRows.map((ev) => ({
-      id: String(ev.id),
-      findingId: String(ev.finding_id),
-      evidenceType: String(ev.evidence_type) as NonNullable<NormalizedFinding['evidence']>[number]['evidenceType'],
-      content: String(ev.content),
-      redacted: Boolean(ev.redacted),
-      artifactRef: ev.artifact_ref ? String(ev.artifact_ref) : null,
-      createdAt: String(ev.created_at),
-    })),
-    remediationCount: Number(remCountRow.count),
-    createdAt: String(row.created_at),
-    updatedAt: row.updated_at ? String(row.updated_at) : String(row.created_at),
-  };
-
-  if (options?.includeNotes) {
-    finding.investigationNotes = getFindingInvestigationNotes(db, id, finding.workspaceId);
-  }
-  if (options?.includeRemediations) {
-    finding.remediations = listRemediations(db, {
-      findingId: id,
-      workspaceIds: finding.workspaceId ? [finding.workspaceId] : [],
-    });
-  }
-  return finding;
+  return enrichFindingRowsBatch(db, [row], options)[0];
 }
 
 const FINDING_BASE_SELECT = `
@@ -572,14 +688,73 @@ export function listFindingsPage(
 
   const rows = db
     .prepare(
-      `${FINDING_BASE_SELECT} ${whereSql} ORDER BY f.updated_at DESC, f.created_at DESC LIMIT ? OFFSET ?`,
+      `${FINDING_BASE_SELECT} ${whereSql} ORDER BY f.updated_at DESC, f.created_at DESC, f.id ASC LIMIT ? OFFSET ?`,
     )
     .all(...params, limit, offset) as Array<Record<string, unknown>>;
-  const items = rows.map((row) => mapEnrichedFindingRow(db, row));
+  const items = enrichFindingRowsBatch(db, rows);
   const hasMore = offset + items.length < totalCount;
   const truncated = hasMore || offset > 0;
 
   return { items, totalCount, limit, offset, hasMore, truncated };
+}
+
+/**
+ * Fetches up to `maxFindings` findings for a single job/workspace inside a
+ * consistent SQLite read snapshot using one COUNT(*), one ordered scan (O(N)
+ * rather than O(N^2) offset scans), and bounded batched enrichment.
+ */
+export function listJobFindingsForReport(
+  db: DatabaseSync,
+  params: { jobId: string; workspaceId: string; maxFindings?: number },
+): { items: NormalizedFinding[]; totalCount: number; truncated: boolean } {
+  const normalizedWs = normalizeRequiredWorkspaceId(params.workspaceId);
+  const maxFindings =
+    typeof params.maxFindings === 'number' && Number.isFinite(params.maxFindings)
+      ? Math.max(1, Math.floor(params.maxFindings))
+      : 50000;
+  if (!normalizedWs) {
+    return { items: [], totalCount: 0, truncated: false };
+  }
+
+  return withReadSnapshot(db, () => {
+    const whereSql = `WHERE f.job_id = ? AND ${VERIFIED_FINDING_WORKSPACE_SQL} = ?`;
+    const countRow = db
+      .prepare(
+        `SELECT COUNT(*) AS count
+         FROM findings f
+         LEFT JOIN assessment_jobs j ON j.id = f.job_id
+         LEFT JOIN targets t ON t.id = f.target_id
+         ${whereSql}`,
+      )
+      .get(params.jobId, normalizedWs) as { count: number } | undefined;
+    const totalCount = Number(countRow?.count ?? 0);
+
+    if (totalCount === 0) {
+      return { items: [], totalCount: 0, truncated: false };
+    }
+
+    const rawRows = db
+      .prepare(
+        `${FINDING_BASE_SELECT} ${whereSql} ORDER BY f.updated_at DESC, f.created_at DESC, f.id ASC LIMIT ?`,
+      )
+      .all(params.jobId, normalizedWs, maxFindings) as Array<Record<string, unknown>>;
+
+    const items: NormalizedFinding[] = [];
+    for (let start = 0; start < rawRows.length; start += FINDING_ENRICH_BATCH_SIZE) {
+      const chunk = rawRows.slice(start, start + FINDING_ENRICH_BATCH_SIZE);
+      const enriched = enrichFindingRowsBatch(db, chunk);
+      for (const item of enriched) {
+        items.push(item);
+      }
+      // Allow GC to reclaim processed raw row objects as enriched findings accumulate.
+      for (let i = start; i < start + chunk.length; i += 1) {
+        (rawRows as Array<Record<string, unknown> | undefined>)[i] = undefined;
+      }
+    }
+
+    const truncated = totalCount > items.length;
+    return { items, totalCount, truncated };
+  });
 }
 
 export function listFindings(
@@ -591,15 +766,23 @@ export function listFindings(
 
 /**
  * Inspects persisted assessment_jobs linked to a remediation via
- * module_id = 'remediation-retest:<remediationId>' or audit_logs.
- * Only a completed, non-demo, engine_live job whose engine run covered the
- * finding's category with outcome='ran' and did not reproduce the same
- * finding fingerprint counts as a verified live retest pass.
+ * remediation_items.retest_job_id or audit_logs.
+ * Only a completed, non-demo, engine_live job matching BOTH exact workspace AND
+ * exact target_id, whose engine run covered the finding's category with outcome='ran',
+ * did not reproduce the vulnerability (including safe native v1/v2 fingerprint
+ * equivalence backed by authoritative test_case_id matching), and for native findings
+ * recorded an unambiguous clean 'pass' result counts as a verified live retest pass.
  */
 export function getRemediationRetestHistory(
   db: DatabaseSync,
   remediationId: string,
-  finding: { engineId: string; category: string; fingerprint: string; workspaceId?: string | null },
+  finding: {
+    engineId: string;
+    category: string;
+    fingerprint: string;
+    workspaceId?: string | null;
+    targetId?: string | null;
+  },
 ): RemediationRetestLink[] {
   // Fail closed whenever workspace context is missing, null, empty, or whitespace-only.
   const normalizedFindingWs = normalizeRequiredWorkspaceId(finding.workspaceId);
@@ -607,11 +790,21 @@ export function getRemediationRetestHistory(
     return [];
   }
 
-  // Scope the remediation lookup itself to the finding's workspace so a mismatched
-  // workspace caller never discovers another workspace's retest_job_id foreign key.
+  // Scope the remediation lookup itself to the finding's workspace and fetch authoritative
+  // finding/parent-job/target identity fields for exact target and fingerprint checks.
   const remRow = db
     .prepare(
-      `SELECT r.retest_job_id, r.updated_at, ${VERIFIED_FINDING_WORKSPACE_SQL} AS finding_workspace_id
+      `SELECT r.retest_job_id,
+              r.updated_at,
+              f.id AS finding_id,
+              f.job_id AS finding_job_id,
+              f.target_id AS finding_target_id,
+              f.engine_id AS finding_engine_id,
+              f.category AS finding_category,
+              f.fingerprint AS finding_fingerprint,
+              j.target_id AS parent_job_target_id,
+              t.id AS target_row_id,
+              ${VERIFIED_FINDING_WORKSPACE_SQL} AS finding_workspace_id
        FROM remediation_items r
        JOIN findings f ON f.id = r.finding_id
        LEFT JOIN assessment_jobs j ON j.id = f.job_id
@@ -619,11 +812,83 @@ export function getRemediationRetestHistory(
        WHERE r.id = ?`,
     )
     .get(remediationId) as
-    | { retest_job_id: string | null; updated_at: string; finding_workspace_id: string | null }
+    | {
+        retest_job_id: string | null;
+        updated_at: string;
+        finding_id: string;
+        finding_job_id: string | null;
+        finding_target_id: string | null;
+        finding_engine_id: string;
+        finding_category: string;
+        finding_fingerprint: string | null;
+        parent_job_target_id: string | null;
+        target_row_id: string | null;
+        finding_workspace_id: string | null;
+      }
     | undefined;
   const persistedRemWs = remRow ? normalizeRequiredWorkspaceId(remRow.finding_workspace_id) : null;
   if (!remRow || !persistedRemWs || persistedRemWs !== normalizedFindingWs) {
     return [];
+  }
+
+  // Authoritative finding identity checks (fail closed on missing, null, malformed, or inconsistent IDs).
+  const findingTargetId = normalizeRequiredEntityId(remRow.finding_target_id);
+  const parentJobTargetId = normalizeRequiredEntityId(remRow.parent_job_target_id);
+  const targetRowId = normalizeRequiredEntityId(remRow.target_row_id);
+  const callerTargetOk =
+    finding.targetId === undefined
+      ? true
+      : (() => {
+          const callerTid = normalizeRequiredEntityId(finding.targetId);
+          return Boolean(callerTid && findingTargetId && callerTid === findingTargetId);
+        })();
+  const authoritativeTargetValid = Boolean(
+    findingTargetId &&
+      parentJobTargetId &&
+      targetRowId &&
+      findingTargetId === parentJobTargetId &&
+      findingTargetId === targetRowId &&
+      callerTargetOk,
+  );
+
+  const authoritativeFingerprint = normalizeRequiredFingerprint(remRow.finding_fingerprint);
+  const callerFingerprint = normalizeRequiredFingerprint(finding.fingerprint);
+  const fingerprintConsistent = Boolean(
+    authoritativeFingerprint &&
+      callerFingerprint &&
+      authoritativeFingerprint === callerFingerprint,
+  );
+  const engineConsistent = remRow.finding_engine_id === finding.engineId;
+  const categoryConsistent =
+    remRow.finding_category.trim().length > 0 &&
+    remRow.finding_category.trim().toLowerCase() === finding.category.trim().toLowerCase();
+
+  // For native findings, resolve authoritative test_case_id from BOTH the parsed v1/v2
+  // fingerprint and the original finding's persisted native_test_results row.
+  let authoritativeNativeTestCaseId: string | null = null;
+  if (remRow.finding_engine_id === 'native' && authoritativeTargetValid && fingerprintConsistent && authoritativeFingerprint) {
+    const parsedFp = parseNativeFingerprint(authoritativeFingerprint);
+    const findingJobId = normalizeRequiredEntityId(remRow.finding_job_id);
+    if (parsedFp && findingJobId) {
+      const originRows = db
+        .prepare(
+          `SELECT test_case_id
+           FROM native_test_results
+           WHERE finding_id = ?
+             AND job_id = ?
+             AND workspace_id = ?
+             AND target_id = ?`,
+        )
+        .all(remRow.finding_id, findingJobId, normalizedFindingWs, findingTargetId!) as Array<{
+        test_case_id: string;
+      }>;
+      if (originRows.length === 1) {
+        const originTestCaseId = normalizeRequiredEntityId(originRows[0].test_case_id);
+        if (originTestCaseId && originTestCaseId === parsedFp.testCaseId) {
+          authoritativeNativeTestCaseId = originTestCaseId;
+        }
+      }
+    }
   }
 
   const auditRows = db
@@ -677,11 +942,14 @@ export function getRemediationRetestHistory(
     const { jobId } = entry;
     const jobRow = jobId
       ? (db
-          .prepare('SELECT id, workspace_id, state, is_demo_execution, execution_mode, summary FROM assessment_jobs WHERE id = ?')
+          .prepare(
+            'SELECT id, workspace_id, target_id, state, is_demo_execution, execution_mode, summary FROM assessment_jobs WHERE id = ?',
+          )
           .get(jobId) as
           | {
               id: string;
               workspace_id: string;
+              target_id: string | null;
               state: JobState;
               is_demo_execution: number;
               execution_mode: ExecutionMode | null;
@@ -713,33 +981,130 @@ export function getRemediationRetestHistory(
     if (seenAuthorizedJobIds.has(jobRow.id)) continue;
     seenAuthorizedJobIds.add(jobRow.id);
 
+    const jobTargetId = normalizeRequiredEntityId(jobRow.target_id);
+    const exactTargetMatches = Boolean(
+      authoritativeTargetValid && jobTargetId && findingTargetId && jobTargetId === findingTargetId,
+    );
+
     const runRow = db
       .prepare(
         `SELECT outcome, categories_covered_json
          FROM job_engine_runs
          WHERE job_id = ? AND engine_id = ?`,
       )
-      .get(jobId, finding.engineId) as
+      .get(jobRow.id, remRow.finding_engine_id) as
       | { outcome: EngineRunOutcome; categories_covered_json: string }
       | undefined;
 
-    const covered = runRow
-      ? (JSON.parse(runRow.categories_covered_json) as string[]).some(
-          (cat) => cat.toLowerCase() === finding.category.toLowerCase(),
-        )
-      : false;
+    let covered = false;
+    if (runRow) {
+      try {
+        const parsedCats = JSON.parse(runRow.categories_covered_json);
+        if (Array.isArray(parsedCats)) {
+          covered = parsedCats.some(
+            (cat) => typeof cat === 'string' && cat.toLowerCase() === remRow.finding_category.toLowerCase(),
+          );
+        }
+      } catch {
+        covered = false;
+      }
+    }
 
-    const reproduced = db
-      .prepare('SELECT COUNT(*) AS count FROM findings WHERE job_id = ? AND fingerprint = ?')
-      .get(jobId, finding.fingerprint) as { count: number };
+    let cleanNoReproduction = false;
+    if (
+      exactTargetMatches &&
+      fingerprintConsistent &&
+      authoritativeFingerprint &&
+      engineConsistent &&
+      categoryConsistent &&
+      findingTargetId
+    ) {
+      const retestFindings = db
+        .prepare(
+          `SELECT fingerprint, engine_id, target_id
+           FROM findings
+           WHERE job_id = ?`,
+        )
+        .all(jobRow.id) as Array<{
+        fingerprint: string | null;
+        engine_id: string;
+        target_id: string | null;
+      }>;
+
+      if (remRow.finding_engine_id === 'native') {
+        if (authoritativeNativeTestCaseId) {
+          let reproducedOrAmbiguous = false;
+          for (const rf of retestFindings) {
+            const rfFp = normalizeRequiredFingerprint(rf.fingerprint);
+            const rfTargetId = normalizeRequiredEntityId(rf.target_id);
+            if (rf.engine_id === 'native' && rfTargetId === findingTargetId) {
+              const parsedRetestFp = rfFp ? parseNativeFingerprint(rfFp) : null;
+              if (!parsedRetestFp) {
+                reproducedOrAmbiguous = true;
+                break;
+              }
+              if (
+                rfFp === authoritativeFingerprint ||
+                parsedRetestFp.testCaseId === authoritativeNativeTestCaseId
+              ) {
+                reproducedOrAmbiguous = true;
+                break;
+              }
+            } else if (rfFp && rfFp === authoritativeFingerprint) {
+              reproducedOrAmbiguous = true;
+              break;
+            }
+          }
+
+          if (!reproducedOrAmbiguous) {
+            const retestResultRows = db
+              .prepare(
+                `SELECT status
+                 FROM native_test_results
+                 WHERE job_id = ?
+                   AND workspace_id = ?
+                   AND target_id = ?
+                   AND test_case_id = ?`,
+              )
+              .all(
+                jobRow.id,
+                normalizedFindingWs,
+                findingTargetId,
+                authoritativeNativeTestCaseId,
+              ) as Array<{ status: string }>;
+
+            // Require an unambiguous clean pass result for the exact test case, target, and workspace.
+            cleanNoReproduction =
+              retestResultRows.length === 1 && retestResultRows[0].status === 'pass';
+          }
+        }
+      } else {
+        // Non-native engines: require exact fingerprint match and fail closed on malformed fingerprints.
+        let reproducedOrMalformed = false;
+        for (const rf of retestFindings) {
+          const rfFp = normalizeRequiredFingerprint(rf.fingerprint);
+          const rfTargetId = normalizeRequiredEntityId(rf.target_id);
+          if (rf.engine_id === remRow.finding_engine_id && rfTargetId === findingTargetId && !rfFp) {
+            reproducedOrMalformed = true;
+            break;
+          }
+          if (rfFp && rfFp === authoritativeFingerprint) {
+            reproducedOrMalformed = true;
+            break;
+          }
+        }
+        cleanNoReproduction = !reproducedOrMalformed;
+      }
+    }
 
     const verifiedLivePass =
+      exactTargetMatches &&
       jobRow.state === 'completed' &&
       jobRow.is_demo_execution === 0 &&
       jobRow.execution_mode === 'engine_live' &&
       runRow?.outcome === 'ran' &&
       covered &&
-      reproduced.count === 0;
+      cleanNoReproduction;
 
     links.push({
       auditId: entry.auditId,
@@ -760,16 +1125,26 @@ export function getRemediationRetestHistory(
 export function findingHasVerifiedLiveRetest(db: DatabaseSync, findingId: string): boolean {
   const finding = db
     .prepare(
-      `SELECT f.engine_id, f.category, f.fingerprint, ${VERIFIED_FINDING_WORKSPACE_SQL} AS workspace_id
+      `SELECT f.engine_id,
+              f.category,
+              f.fingerprint,
+              f.target_id,
+              ${VERIFIED_FINDING_WORKSPACE_SQL} AS workspace_id
        FROM findings f
        LEFT JOIN assessment_jobs j ON j.id = f.job_id
        LEFT JOIN targets t ON t.id = f.target_id
        WHERE f.id = ?`,
     )
     .get(findingId) as
-    | { engine_id: string; category: string; fingerprint: string; workspace_id: string | null }
+    | {
+        engine_id: string;
+        category: string;
+        fingerprint: string;
+        target_id: string | null;
+        workspace_id: string | null;
+      }
     | undefined;
-  if (!finding) return false;
+  if (!finding || !finding.workspace_id || !finding.target_id) return false;
 
   const remRows = db
     .prepare('SELECT id FROM remediation_items WHERE finding_id = ?')
@@ -781,6 +1156,7 @@ export function findingHasVerifiedLiveRetest(db: DatabaseSync, findingId: string
       category: finding.category,
       fingerprint: finding.fingerprint,
       workspaceId: finding.workspace_id,
+      targetId: finding.target_id,
     });
     if (history.some((entry) => entry.verifiedLivePass)) {
       return true;
@@ -792,7 +1168,12 @@ export function findingHasVerifiedLiveRetest(db: DatabaseSync, findingId: string
 export function remediationHasVerifiedLiveRetest(db: DatabaseSync, remediationId: string): boolean {
   const row = db
     .prepare(
-      `SELECT r.id, f.engine_id, f.category, f.fingerprint, ${VERIFIED_FINDING_WORKSPACE_SQL} AS workspace_id
+      `SELECT r.id,
+              f.engine_id,
+              f.category,
+              f.fingerprint,
+              f.target_id,
+              ${VERIFIED_FINDING_WORKSPACE_SQL} AS workspace_id
        FROM remediation_items r
        JOIN findings f ON f.id = r.finding_id
        LEFT JOIN assessment_jobs j ON j.id = f.job_id
@@ -800,15 +1181,23 @@ export function remediationHasVerifiedLiveRetest(db: DatabaseSync, remediationId
        WHERE r.id = ?`,
     )
     .get(remediationId) as
-    | { id: string; engine_id: string; category: string; fingerprint: string; workspace_id: string | null }
+    | {
+        id: string;
+        engine_id: string;
+        category: string;
+        fingerprint: string;
+        target_id: string | null;
+        workspace_id: string | null;
+      }
     | undefined;
-  if (!row) return false;
+  if (!row || !row.workspace_id || !row.target_id) return false;
 
   const history = getRemediationRetestHistory(db, row.id, {
     engineId: row.engine_id,
     category: row.category,
     fingerprint: row.fingerprint,
     workspaceId: row.workspace_id,
+    targetId: row.target_id,
   });
   return history.some((entry) => entry.verifiedLivePass);
 }
@@ -852,6 +1241,7 @@ function mapRemediationRow(
     category: String(row.finding_category),
     fingerprint: String(row.finding_fingerprint),
     workspaceId: workspaceId ?? null,
+    targetId: row.target_id ? String(row.target_id) : null,
   });
 
   const item: RemediationItemRecord = {
@@ -995,7 +1385,7 @@ export function listRemediationsPage(
 
   const rows = db
     .prepare(
-      `${REMEDIATION_BASE_SELECT} ${whereSql} ORDER BY r.updated_at DESC, r.created_at DESC LIMIT ? OFFSET ?`,
+      `${REMEDIATION_BASE_SELECT} ${whereSql} ORDER BY r.updated_at DESC, r.created_at DESC, r.id ASC LIMIT ? OFFSET ?`,
     )
     .all(...params, limit, offset) as Array<Record<string, unknown>>;
   const items = rows.map((row) => mapRemediationRow(db, row));
@@ -1048,20 +1438,32 @@ export function recordRemediationRetestAudit(
 
   const remRow = db
     .prepare(
-      `SELECT r.id, ${VERIFIED_FINDING_WORKSPACE_SQL} AS finding_workspace_id
+      `SELECT r.id,
+              f.target_id AS finding_target_id,
+              j.target_id AS parent_job_target_id,
+              t.id AS target_row_id,
+              ${VERIFIED_FINDING_WORKSPACE_SQL} AS finding_workspace_id
        FROM remediation_items r
        JOIN findings f ON f.id = r.finding_id
        LEFT JOIN assessment_jobs j ON j.id = f.job_id
        LEFT JOIN targets t ON t.id = f.target_id
        WHERE r.id = ?`,
     )
-    .get(remediationId) as { id: string; finding_workspace_id: string | null } | undefined;
+    .get(remediationId) as
+    | {
+        id: string;
+        finding_target_id: string | null;
+        parent_job_target_id: string | null;
+        target_row_id: string | null;
+        finding_workspace_id: string | null;
+      }
+    | undefined;
   if (!remRow) {
     throw new Error(`REMEDIATION_NOT_FOUND:${remediationId}`);
   }
   const jobRow = db
-    .prepare('SELECT id, workspace_id FROM assessment_jobs WHERE id = ?')
-    .get(jobId) as { id: string; workspace_id: string } | undefined;
+    .prepare('SELECT id, workspace_id, target_id FROM assessment_jobs WHERE id = ?')
+    .get(jobId) as { id: string; workspace_id: string; target_id: string | null } | undefined;
   if (!jobRow) {
     throw new Error(`JOB_NOT_FOUND:${jobId}`);
   }
@@ -1072,6 +1474,23 @@ export function recordRemediationRetestAudit(
   }
   if (providedWorkspaceId !== null && providedWorkspaceId !== findingWorkspaceId) {
     throw new Error(`WORKSPACE_FORBIDDEN:provided workspaceId "${providedWorkspaceId}" does not match finding workspace.`);
+  }
+  const findingTargetId = normalizeRequiredEntityId(remRow.finding_target_id);
+  const parentJobTargetId = normalizeRequiredEntityId(remRow.parent_job_target_id);
+  const targetRowId = normalizeRequiredEntityId(remRow.target_row_id);
+  const jobTargetId = normalizeRequiredEntityId(jobRow.target_id);
+  if (
+    !findingTargetId ||
+    !parentJobTargetId ||
+    !targetRowId ||
+    !jobTargetId ||
+    findingTargetId !== parentJobTargetId ||
+    findingTargetId !== targetRowId ||
+    jobTargetId !== findingTargetId
+  ) {
+    throw new Error(
+      `CROSS_TARGET_RETEST_REJECTED:retest job "${jobId}" target does not match remediation finding target.`,
+    );
   }
 
   const now = new Date().toISOString();

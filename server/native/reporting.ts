@@ -43,6 +43,13 @@ export interface NativeJobReportPayload {
     benignControls: number;
     benignControlFailures: number;
     findingsRecorded: number;
+    findingsReturned: number;
+    findingsTruncated: boolean;
+  };
+  findingsPagination: {
+    totalCount: number;
+    returnedCount: number;
+    truncated: boolean;
   };
   results: NativeTestResultRecord[];
   findings: Array<{
@@ -153,6 +160,7 @@ export function buildNativeJobReport(
   job: AssessmentJobRecord,
   results: NativeTestResultRecord[],
   findings: NormalizedFinding[],
+  options?: { totalFindingsCount?: number; findingsTruncated?: boolean },
 ): NativeJobReportPayload {
   const pass = results.filter((r) => r.status === 'pass').length;
   const fail = results.filter((r) => r.status === 'fail').length;
@@ -203,7 +211,32 @@ export function buildNativeJobReport(
       skipped,
       benignControls,
       benignControlFailures,
-      findingsRecorded: findings.length,
+      findingsRecorded:
+        typeof options?.totalFindingsCount === 'number' &&
+        Number.isFinite(options.totalFindingsCount) &&
+        options.totalFindingsCount >= findings.length
+          ? Math.floor(options.totalFindingsCount)
+          : findings.length,
+      findingsReturned: findings.length,
+      findingsTruncated: Boolean(
+        options?.findingsTruncated ||
+          (typeof options?.totalFindingsCount === 'number' &&
+            options.totalFindingsCount > findings.length),
+      ),
+    },
+    findingsPagination: {
+      totalCount:
+        typeof options?.totalFindingsCount === 'number' &&
+        Number.isFinite(options.totalFindingsCount) &&
+        options.totalFindingsCount >= findings.length
+          ? Math.floor(options.totalFindingsCount)
+          : findings.length,
+      returnedCount: findings.length,
+      truncated: Boolean(
+        options?.findingsTruncated ||
+          (typeof options?.totalFindingsCount === 'number' &&
+            options.totalFindingsCount > findings.length),
+      ),
     },
     results: results.map((r) => ({
       ...r,
@@ -275,7 +308,32 @@ export function renderReportCsv(report: NativeJobReportPayload): string {
       .join(','),
   );
 
-  return [headers.join(','), ...rows].join('\n');
+  const lines = [headers.join(','), ...rows];
+  if (report.findingsPagination.truncated) {
+    lines.push(
+      [
+        report.job.id,
+        report.job.targetName,
+        'REPORT_TRUNCATED',
+        'metadata',
+        'completeness',
+        `Findings truncated: returned ${report.findingsPagination.returnedCount} of ${report.findingsPagination.totalCount}`,
+        'false',
+        'warning',
+        'informational',
+        '',
+        '',
+        '',
+        '',
+        `Report findings were truncated at ${report.findingsPagination.returnedCount} of ${report.findingsPagination.totalCount} total persisted findings.`,
+        'Narrow query scope or retrieve findings via paginated /api/findings endpoint.',
+        report.job.executionMode ?? '',
+      ]
+        .map(neutralizeCsvCell)
+        .join(','),
+    );
+  }
+  return lines.join('\n');
 }
 
 export function escapeMdCell(value: unknown): string {
@@ -309,12 +367,19 @@ export function renderReportMarkdown(report: NativeJobReportPayload): string {
     `- **Started:** ${report.job.startedAt ?? 'n/a'}`,
     `- **Completed:** ${report.job.completedAt ?? 'n/a'}`,
     `- **Duration (ms):** ${report.job.durationMs ?? 'n/a'}`,
+    `- **Findings Completeness:** ${report.findingsPagination.returnedCount} / ${report.findingsPagination.totalCount} (${report.findingsPagination.truncated ? 'TRUNCATED' : 'COMPLETE'})`,
+    ...(report.findingsPagination.truncated
+      ? [
+          '',
+          `> **Truncation Warning:** This report includes only ${report.findingsPagination.returnedCount} of ${report.findingsPagination.totalCount} persisted findings.`,
+        ]
+      : []),
     '',
     '## Outcome Counts',
     '',
-    `| Total | Pass | Fail | Error | Skipped | Benign Controls | Control Failures | Findings Recorded |`,
-    `| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`,
-    `| ${report.counts.total} | ${report.counts.pass} | ${report.counts.fail} | ${report.counts.error} | ${report.counts.skipped} | ${report.counts.benignControls} | ${report.counts.benignControlFailures} | ${report.counts.findingsRecorded} |`,
+    `| Total | Pass | Fail | Error | Skipped | Benign Controls | Control Failures | Findings Recorded | Findings Returned |`,
+    `| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`,
+    `| ${report.counts.total} | ${report.counts.pass} | ${report.counts.fail} | ${report.counts.error} | ${report.counts.skipped} | ${report.counts.benignControls} | ${report.counts.benignControlFailures} | ${report.counts.findingsRecorded} | ${report.counts.findingsReturned} |`,
     '',
     '## Per-Test Execution Results',
     '',
